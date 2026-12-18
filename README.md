@@ -71,52 +71,16 @@ The output is `jaketv\x64\Release\jaketv.exe`. Vcpkg deploys the runtime DLLs ne
 
 ### Build the installer
 
-## Updates and Releases
-
-JakeTV checks `https://github.com/jakehvh/JakeTV/releases/latest/download/latest.json` after startup login. The check is silent on failure; **Help → Check for Updates...** reports errors and supports retry. When a newer version is found, the dialog shows the release notes and a **Download** button that opens the installer URL in your browser. Set the `JAKETV_UPDATE_URL` environment variable to override the manifest URL for testing or self-hosted releases.
-
-The repository must be public for unauthenticated update checks and installer downloads to work.
-
-### Publishing a release
-
-1. Update the version in `jaketv/src/version.hpp` (`JAKETV_VERSION_STRING` and numeric version fields) and in `jaketv/resources/app.rc` (`FILEVERSION` / `PRODUCTVERSION`).
-2. Commit and push the change.
-3. Tag and push:
-
-   ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-
-4. The GitHub Actions workflow in `.github/workflows/release.yml` verifies that the tag matches `version.hpp`, restores the vcpkg packages, builds the Release app and installer, and publishes a GitHub Release containing `JakeTV-Setup-<version>.exe` and `latest.json`.
-
-For a local release build, run `installer\build.ps1` and upload both files from `installer\Output` to the matching GitHub Release.
-
-## Project Structure
-
-```text
-jaketv/
-  src/
-    entry.cpp              App entry point and lifecycle
-    version.hpp            Shared version definitions
-    app_resource.hpp       Windows resource IDs
-    core/                  Accounts, icon cache, media player, updater, Xtream service
-    menu/                  Win95 menus/dialogs, guide, player overlay, widgets
-    worker/                Background task queue
-    utils/                 Config, HTTP/curl, D3D11 window, image/stb_image, Xtream client
-  resources/               App icon and Windows version resource script
-  jaketv.vcxproj           Visual Studio project
-installer/                 Inno Setup script, build script, notices and license texts
-.github/workflows/         Tagged release workflow
-vcpkg.json                 Pinned dependency manifest
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Notes "What's new in this release"
 ```
 
-### Architecture notes
+Outputs:
 
-- The UI thread renders Dear ImGui through D3D11. Network requests, EPG fetches, icon downloads, and update checks run on the background worker queue.
-- The guide fetches EPG per visible channel on demand and caches results for the active login session. Channel icons are downloaded and decoded off the UI thread, then uploaded as D3D11 textures on the UI thread.
-- `c_player` owns FFmpeg decode/presentation and WASAPI audio threads. It publishes a D3D11 texture that both the mini player and fullscreen views render.
-- Player video is currently software decoded; D3D11VA hardware decode is not enabled yet.
+- `installer\Output\JakeTV-Setup-<version>.exe`
+- `installer\Output\latest.json` — update manifest containing version, download URL, SHA-256, size, and release notes
+
+The build script checks that all required runtime DLLs are present before compiling the installer. Useful parameters: `-Configuration`, `-PlatformToolset`, `-Notes`, and `-SkipBuild`.
 
 ## License
 
