@@ -38,7 +38,11 @@ jobs:
 
       - name: Build installer
         shell: pwsh
-        run: ./installer/build.ps1
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $displayVersion = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property catalog_productDisplayVersion | Select-Object -First 1
+          $toolset = if ($displayVersion -like "18.*") { "v145" } else { "v143" }
+          ./installer/build.ps1 -PlatformToolset $toolset
 
       - name: Create release
         shell: pwsh
