@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path jaketv/src/version.hpp -Pattern '#define\s+JAKETV_VERSION_STRING\s+"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw "Missing JAKETV_VERSION_STRING" }
+          $expected = "v" + $match.Matches[0].Groups[1].Value
+          if ($expected -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match version.hpp ($expected)" }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Integrate vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = $env:VCPKG_ROOT
+          if (-not $vcpkgRoot) { $vcpkgRoot = "C:\vcpkg" }
+          $vcpkg = Join-Path $vcpkgRoot "vcpkg.exe"
+          if (-not (Test-Path $vcpkg)) { throw "vcpkg not found at $vcpkg" }
+          & $vcpkg integrate install
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build installer
+        shell: pwsh
+        run: ./installer/build.ps1
+
+      - name: Create release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $match = Select-String -Path jaketv/src/version.hpp -Pattern '#define\s+JAKETV_VERSION_STRING\s+"([^"]+)"' | Select-Object -First 1
+          $version = $match.Matches[0].Groups[1].Value
+          $installer = "installer/Output/JakeTV-Setup-$version.exe"
+          $manifest = "installer/Output/latest.json"
+          gh release create "${{ github.ref_name }}" $installer $manifest --title "JakeTV $version" --generate-notes

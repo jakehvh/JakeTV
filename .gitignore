@@ -399,3 +399,10 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+
+# vcpkg manifest installation
+vcpkg_installed/
+
+# Installer build output
+installer/Output/
+installer/staging/

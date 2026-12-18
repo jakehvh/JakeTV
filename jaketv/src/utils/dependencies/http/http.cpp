@@ -1,4 +1,5 @@
 #include "http.hpp"
+#include "../../../version.hpp"
 
 #include <curl/curl.h>
 
@@ -44,7 +45,7 @@ namespace jaketv
 		curl_easy_setopt( curl, CURLOPT_CONNECTTIMEOUT, 10L );
 		curl_easy_setopt( curl, CURLOPT_TIMEOUT, 20L );
 		curl_easy_setopt( curl, CURLOPT_NOSIGNAL, 1L );
-		curl_easy_setopt( curl, CURLOPT_USERAGENT, "JakeTV/0.1" );
+		curl_easy_setopt( curl, CURLOPT_USERAGENT, "JakeTV/" JAKETV_VERSION_STRING );
 		curl_easy_setopt( curl, CURLOPT_ACCEPT_ENCODING, "" );
 		curl_easy_setopt( curl, CURLOPT_ERRORBUFFER, error_buffer );
 		curl_easy_setopt( curl, CURLOPT_WRITEFUNCTION, write_body );

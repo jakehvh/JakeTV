@@ -1,6 +1,7 @@
 #include "menu/menu.hpp"
 #include "core/app_icon.hpp"
 #include "core/media_player.hpp"
+#include "core/update_checker.hpp"
 #include "core/xtream_service.hpp"
 #include "worker/worker.hpp"
 
@@ -36,6 +37,7 @@ int WINAPI WinMain( HINSTANCE instance_handle, HINSTANCE previous_instance, PSTR
 	jaketv::menu::init( );
 	jaketv::worker.start( );
 	jaketv::xtream_service.init( );
+	jaketv::updater.check( false );
 
 	jaketv::window.run( [ ]( )
 	{

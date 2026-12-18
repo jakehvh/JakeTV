@@ -9,9 +9,12 @@
 #include "../core/app_icon.hpp"
 #include "../core/icon_cache.hpp"
 #include "../core/media_player.hpp"
+#include "../core/update_checker.hpp"
 #include "win95/win95.hpp"
 #include "../core/xtream_service.hpp"
 #include "../utils/dependencies/config/config.hpp"
+#include "../utils/dependencies/imgui/imgui_internal.h"
+#include "../version.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +56,7 @@ namespace jaketv::menu
 			action_close,
 			action_always_on_top,
 			action_shortcuts,
+			action_check_updates,
 			action_about
 		};
 
@@ -106,6 +110,7 @@ namespace jaketv::menu
 
 		win95::menu_entry help_entries[] = {
 			{ "Keyboard Shortcuts", action_shortcuts },
+			{ "Check for Updates...", action_check_updates },
 			{ nullptr },
 			{ "About JakeTV", action_about }
 		};
@@ -159,12 +164,18 @@ namespace jaketv::menu
 			bool m_open = false;
 		};
 
+		struct update_dialog_t
+		{
+			bool m_open = false;
+		};
+
 		account_dialog_t account_dialog;
 		accounts_dialog_t accounts_dialog;
 		import_dialog_t import_dialog;
 		settings_dialog_t settings_dialog;
 		shortcuts_dialog_t shortcuts_dialog;
 		about_dialog_t about_dialog;
+		update_dialog_t update_dialog;
 
 		void close_all_dialogs( )
 		{
@@ -174,6 +185,7 @@ namespace jaketv::menu
 			settings_dialog.m_open = false;
 			shortcuts_dialog.m_open = false;
 			about_dialog.m_open = false;
+			update_dialog.m_open = false;
 		}
 
 		int default_port( const std::string& host, const std::string& scheme )
@@ -565,6 +577,12 @@ namespace jaketv::menu
 		{
 			close_all_dialogs( );
 			about_dialog.m_open = true;
+		}
+
+		void open_update_dialog( )
+		{
+			close_all_dialogs( );
+			update_dialog.m_open = true;
 		}
 
 		void begin_dialog( const char* id, const char* title, ImVec2 size, ImVec2& wp, ImVec2& ws )
@@ -1100,6 +1118,158 @@ namespace jaketv::menu
 			end_dialog( );
 		}
 
+		void add_clipped_text( ImDrawList* dl, ImVec2 pos, ImColor col, const char* text, float max_width )
+		{
+			if ( text == nullptr || text[ 0 ] == '\0' || max_width <= 0.0f )
+				return;
+
+			const float lh = ImGui::GetTextLineHeight( );
+			const ImVec2 pos_max( pos.x + max_width, pos.y + lh );
+			ImGui::PushStyleColor( ImGuiCol_Text, col.Value );
+			ImGui::RenderTextEllipsis( dl, pos, pos_max, pos_max.x, text, nullptr, nullptr );
+			ImGui::PopStyleColor( );
+		}
+
+		void render_update_dialog( )
+		{
+			if ( !update_dialog.m_open )
+				return;
+
+			const e_update_state state = updater.state( );
+			const update_info_t info = updater.info( );
+			const std::string error = updater.error( );
+			const char* title = state == e_update_state::update_available ? "Update Available" : "Check for Updates";
+			const float padding = 12.0f;
+			const float lh = ImGui::GetTextLineHeight( );
+			ImVec2 wp{ };
+			ImVec2 ws{ };
+			begin_dialog( "##update_dialog", title, ImVec2( 420.0f, 270.0f ), wp, ws );
+
+			ImDrawList* dl = ImGui::GetWindowDrawList( );
+			const float left = wp.x + padding;
+			const float content_w = ws.x - padding * 2.0f;
+			const float btn_h = 23.0f;
+			const float btn_y = wp.y + ws.y - padding - btn_h;
+			float y = wp.y + 38.0f;
+
+			if ( state == e_update_state::update_checking )
+			{
+				const char* message = "Checking for updates...";
+				const ImVec2 message_size = ImGui::CalcTextSize( message );
+				dl->AddText( ImVec2( std::floor( wp.x + ( ws.x - message_size.x ) * 0.5f ), std::floor( wp.y + ( ws.y - message_size.y ) * 0.5f ) ), win95::c_text, message );
+
+				const float close_w = 76.0f;
+				ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w, btn_y ) );
+				if ( win95::button( "Close", ImVec2( close_w, btn_h ) ) )
+					update_dialog.m_open = false;
+			}
+			else if ( state == e_update_state::update_available )
+			{
+				dl->AddText( ImVec2( left, y ), win95::c_text, "A new version of JakeTV is available." );
+				y += lh + 6.0f;
+
+				char current_buf[ 128 ]{ };
+				std::snprintf( current_buf, sizeof( current_buf ), "Installed version: %s", JAKETV_VERSION_STRING );
+				dl->AddText( ImVec2( left, y ), win95::c_text, current_buf );
+				y += lh + 2.0f;
+
+				char latest_buf[ 128 ]{ };
+				std::snprintf( latest_buf, sizeof( latest_buf ), "New version: %s", info.m_version.c_str( ) );
+				dl->AddText( ImVec2( left, y ), win95::c_text, latest_buf );
+				y += lh + 8.0f;
+
+				const float notes_b_y = btn_y - 10.0f;
+				if ( notes_b_y - y >= lh + 8.0f )
+				{
+					const ImVec2 box_a( left, y );
+					const ImVec2 box_b( left + content_w, notes_b_y );
+					dl->AddRectFilled( box_a, box_b, win95::c_field_bg );
+					win95::draw_sunken( dl, box_a, box_b );
+					dl->PushClipRect( ImVec2( box_a.x + 4.0f, box_a.y + 4.0f ), ImVec2( box_b.x - 4.0f, box_b.y - 4.0f ), true );
+
+					const std::string notes_text = info.m_notes.empty( ) ? "See the release page for details." : info.m_notes;
+					float line_y = box_a.y + 6.0f;
+					std::size_t start = 0;
+					while ( start <= notes_text.size( ) )
+					{
+						const std::size_t end = notes_text.find( '\n', start );
+						const std::string raw_line = notes_text.substr( start, end == std::string::npos ? std::string::npos : end - start );
+						if ( line_y + lh > box_b.y - 2.0f )
+							break;
+
+						if ( !raw_line.empty( ) && raw_line.back( ) == '\r' )
+						{
+							const std::string display = raw_line.substr( 0, raw_line.size( ) - 1 );
+							add_clipped_text( dl, ImVec2( box_a.x + 6.0f, line_y ), win95::c_text, display.c_str( ), content_w - 12.0f );
+						}
+						else if ( !raw_line.empty( ) )
+							add_clipped_text( dl, ImVec2( box_a.x + 6.0f, line_y ), win95::c_text, raw_line.c_str( ), content_w - 12.0f );
+
+						line_y += lh + 2.0f;
+						if ( end == std::string::npos )
+							break;
+						start = end + 1;
+					}
+
+					dl->PopClipRect( );
+				}
+
+				const float download_w = 92.0f;
+				const float later_w = 76.0f;
+				ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - later_w, btn_y ) );
+				if ( win95::button( "Later", ImVec2( later_w, btn_h ) ) )
+					update_dialog.m_open = false;
+
+				ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - later_w - 8.0f - download_w, btn_y ) );
+				if ( win95::button( "Download", ImVec2( download_w, btn_h ) ) )
+				{
+					if ( updater.open_download( ) )
+						update_dialog.m_open = false;
+				}
+			}
+			else if ( state == e_update_state::update_up_to_date )
+			{
+				dl->AddText( ImVec2( left, y ), win95::c_text, "JakeTV is up to date." );
+				y += lh + 4.0f;
+
+				char version_buf[ 128 ]{ };
+				std::snprintf( version_buf, sizeof( version_buf ), "Installed version: %s", JAKETV_VERSION_STRING );
+				dl->AddText( ImVec2( left, y ), win95::c_disabled, version_buf );
+
+				const float close_w = 76.0f;
+				ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w, btn_y ) );
+				if ( win95::button( "Close", ImVec2( close_w, btn_h ) ) )
+					update_dialog.m_open = false;
+			}
+			else if ( state == e_update_state::update_failed )
+			{
+				dl->AddText( ImVec2( left, y ), win95::c_text, "Could not check for updates." );
+				y += lh + 6.0f;
+				add_clipped_text( dl, ImVec2( left, y ), win95::c_disabled, error.c_str( ), content_w );
+
+				const float retry_w = 76.0f;
+				const float close_w = 76.0f;
+				ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w, btn_y ) );
+				if ( win95::button( "Close", ImVec2( close_w, btn_h ) ) )
+					update_dialog.m_open = false;
+
+				ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w - 8.0f - retry_w, btn_y ) );
+				if ( win95::button( "Retry", ImVec2( retry_w, btn_h ) ) )
+					updater.check( true );
+			}
+			else
+			{
+				dl->AddText( ImVec2( left, y ), win95::c_text, "No update information available." );
+
+				const float close_w = 76.0f;
+				ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w, btn_y ) );
+				if ( win95::button( "Close", ImVec2( close_w, btn_h ) ) )
+					update_dialog.m_open = false;
+			}
+
+			end_dialog( );
+		}
+
 		void render_about_dialog( )
 		{
 			if ( !about_dialog.m_open )
@@ -1131,7 +1301,7 @@ namespace jaketv::menu
 			}
 
 			dl->AddText( ImVec2( text_x, wp.y + 34.0f ), win95::c_text, "JakeTV" );
-			dl->AddText( ImVec2( text_x, wp.y + 34.0f + lh + 4.0f ), win95::c_disabled, "Version 0.1" );
+			dl->AddText( ImVec2( text_x, wp.y + 34.0f + lh + 4.0f ), win95::c_disabled, "Version " JAKETV_VERSION_STRING );
 
 			static const char* lines[] = {
 				"IPTV player for Windows"
@@ -1454,6 +1624,13 @@ namespace jaketv::menu
 				return;
 			}
 
+			if ( action == action_check_updates )
+			{
+				open_update_dialog( );
+				updater.check( true );
+				return;
+			}
+
 			if ( action == action_about )
 			{
 				open_about_dialog( );
@@ -1580,6 +1757,14 @@ namespace jaketv::menu
 		render_settings_dialog( );
 		render_shortcuts_dialog( );
 		render_about_dialog( );
+
+		if ( updater.popup_requested( ) && !update_dialog.m_open )
+		{
+			close_all_dialogs( );
+			update_dialog.m_open = true;
+		}
+
+		render_update_dialog( );
 
 		if ( wl.close_clicked )
 			window.close( );

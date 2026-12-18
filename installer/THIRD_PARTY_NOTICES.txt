@@ -1,0 +1,34 @@
+JakeTV bundles the following third-party components.
+
+FFmpeg libraries (avcodec, avformat, avutil, swresample, swscale)
+License: GNU Lesser General Public License 2.1 or later
+Source: https://ffmpeg.org/
+License text: licenses/ffmpeg.txt
+
+libcurl
+License: curl license
+Source: https://curl.se/libcurl/
+License text: licenses/curl.txt
+
+zlib
+License: zlib license
+Source: https://zlib.net/
+License text: licenses/zlib.txt
+
+Dear ImGui
+License: MIT
+Copyright (c) 2014-2025 Omar Cornut
+Source: https://github.com/ocornut/imgui
+License text: licenses/imgui.txt
+
+nlohmann/json
+License: MIT
+Copyright (c) 2013-2025 Niels Lohmann
+Source: https://github.com/nlohmann/json
+License text: licenses/nlohmann_json.txt
+
+stb_image
+License: MIT or public domain (dual licensed)
+Copyright (c) 2017 Sean Barrett
+Source: https://github.com/nothings/stb
+License text: licenses/stb_image.txt
