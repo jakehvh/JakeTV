@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="jaketv/jaketv.vcxproj" Id="5e436c8a-f7c8-4f7e-a43c-1a4fedcdd9af" />
+</Solution>

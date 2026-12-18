@@ -1,0 +1,1106 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "guide.hpp"
+
+#include "menu.hpp"
+#include "player.hpp"
+#include "win95/win95.hpp"
+#include "../core/icon_cache.hpp"
+#include "../core/xtream_service.hpp"
+#include "../worker/worker.hpp"
+#include "../utils/dependencies/imgui/imgui_internal.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace jaketv::menu::guide
+{
+	using namespace win95;
+
+	namespace
+	{
+		const float toolbar_h = 26.0f;
+		const float ruler_h = 24.0f;
+		const float row_h = 42.0f;
+		const float channel_col_w = 190.0f;
+		const float scrollbar_size = 16.0f;
+		const float details_h = 68.0f;
+		const float gap = 4.0f;
+		const float zoom_steps[] = { 1.0f, 1.5f, 2.0f, 3.0f };
+
+		struct epg_channel_t
+		{
+			int m_state = 0;
+			std::vector< xtream::epg_program_t > m_programs{ };
+		};
+
+		struct guide_state_t
+		{
+			bool m_view_initialized = false;
+			bool m_view_dirty = true;
+			float m_scroll_y = 0.0f;
+			double m_view_start = 0.0;
+			int m_zoom = 2;
+			int m_selected_channel = -1;
+			int m_selected_program = -1;
+			int m_session = -1;
+			std::int64_t m_epg_min = 0;
+			std::int64_t m_epg_max = 0;
+			int m_epg_generation = 0;
+			bool m_focus_search = false;
+			bool m_scroll_to_selection = false;
+			char m_search[ 128 ]{ };
+			std::vector< const xtream::live_stream_t* > m_view{ };
+			std::unordered_map< int, epg_channel_t > m_epg{ };
+		};
+
+		guide_state_t& state( )
+		{
+			static guide_state_t st;
+			return st;
+		}
+
+		char lower_ascii( char c )
+		{
+			return c >= 'A' && c <= 'Z' ? static_cast< char >( c - 'A' + 'a' ) : c;
+		}
+
+		bool contains_query( const std::string& text, const std::string& query )
+		{
+			if ( query.empty( ) )
+				return true;
+			if ( query.size( ) > text.size( ) )
+				return false;
+
+			for ( std::size_t i = 0; i + query.size( ) <= text.size( ); i++ )
+			{
+				bool matches = true;
+				for ( std::size_t j = 0; j < query.size( ); j++ )
+				{
+					if ( lower_ascii( text[ i + j ] ) != query[ j ] )
+					{
+						matches = false;
+						break;
+					}
+				}
+				if ( matches )
+					return true;
+			}
+
+			return false;
+		}
+
+		void rebuild_view( guide_state_t& st, const std::vector< xtream::live_stream_t >& all_streams )
+		{
+			st.m_view.clear( );
+
+			std::string query( st.m_search );
+			for ( char& c : query )
+				c = lower_ascii( c );
+
+			for ( const xtream::live_stream_t& stream : all_streams )
+			{
+				if ( !query.empty( ) && !contains_query( stream.m_name, query ) && !contains_query( std::to_string( stream.m_num ), query ) )
+					continue;
+
+				st.m_view.push_back( &stream );
+			}
+
+			st.m_view_dirty = false;
+		}
+
+		epg_channel_t* find_epg( guide_state_t& st, int stream_id )
+		{
+			const auto it = st.m_epg.find( stream_id );
+			if ( it == st.m_epg.end( ) )
+				return nullptr;
+
+			return &it->second;
+		}
+
+		const std::vector< xtream::epg_program_t >& programs_for( guide_state_t& st, int stream_id )
+		{
+			static const std::vector< xtream::epg_program_t > empty{ };
+			epg_channel_t* channel = find_epg( st, stream_id );
+			if ( channel == nullptr )
+				return empty;
+
+			return channel->m_programs;
+		}
+
+		void on_epg_loaded( int session, int generation, int stream_id, bool ok, const std::vector< xtream::epg_program_t >& programs )
+		{
+			guide_state_t& st = state( );
+			if ( session != st.m_session || generation != st.m_epg_generation )
+				return;
+
+			const auto it = st.m_epg.find( stream_id );
+			if ( it == st.m_epg.end( ) )
+				return;
+
+			epg_channel_t& entry = it->second;
+			entry.m_state = ok ? 2 : 3;
+			entry.m_programs = programs;
+
+			if ( !ok )
+				return;
+
+			for ( const xtream::epg_program_t& program : programs )
+			{
+				if ( st.m_epg_min == 0 || program.m_start < st.m_epg_min )
+					st.m_epg_min = program.m_start;
+				if ( program.m_stop > st.m_epg_max )
+					st.m_epg_max = program.m_stop;
+			}
+		}
+
+		void request_epg( const xtream::live_stream_t& stream )
+		{
+			guide_state_t& st = state( );
+			const auto it = st.m_epg.find( stream.m_stream_id );
+			if ( it != st.m_epg.end( ) && it->second.m_state != 0 )
+				return;
+
+			epg_channel_t& entry = st.m_epg[ stream.m_stream_id ];
+			entry.m_state = 1;
+
+			const xtream::account_t account = xtream_service.account( );
+			const int session = st.m_session;
+			const int generation = st.m_epg_generation;
+			const int stream_id = stream.m_stream_id;
+
+			worker.submit( [ account, session, generation, stream_id ]
+			{
+				xtream::c_client client( account );
+				std::vector< xtream::epg_program_t > programs{ };
+				std::string error{ };
+				const bool ok = client.get_simple_data_table( stream_id, programs, error );
+
+				worker.post( [ session, generation, stream_id, ok, programs ]
+				{
+					on_epg_loaded( session, generation, stream_id, ok, programs );
+				} );
+			} );
+		}
+
+		void format_time( std::int64_t seconds, char* buffer, std::size_t size )
+		{
+			const std::time_t t = static_cast< std::time_t >( seconds );
+			std::tm tm{ };
+			localtime_s( &tm, &t );
+
+			int hour = tm.tm_hour % 12;
+			if ( hour == 0 )
+				hour = 12;
+
+			std::snprintf( buffer, size, "%d:%02d %s", hour, tm.tm_min, tm.tm_hour >= 12 ? "PM" : "AM" );
+		}
+
+		void format_time_range( std::int64_t start, std::int64_t stop, char* buffer, std::size_t size )
+		{
+			char start_buf[ 32 ]{ };
+			char stop_buf[ 32 ]{ };
+			format_time( start, start_buf, sizeof( start_buf ) );
+			format_time( stop, stop_buf, sizeof( stop_buf ) );
+			std::snprintf( buffer, size, "%s - %s", start_buf, stop_buf );
+		}
+
+		void format_date( std::int64_t seconds, char* buffer, std::size_t size )
+		{
+			static const char* weekdays[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+			static const char* months[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+			const std::time_t t = static_cast< std::time_t >( seconds );
+			std::tm tm{ };
+			localtime_s( &tm, &t );
+			std::snprintf( buffer, size, "%s, %s %d", weekdays[ tm.tm_wday ], months[ tm.tm_mon ], tm.tm_mday );
+		}
+
+		void format_ruler_label( std::int64_t seconds, char* buffer, std::size_t size )
+		{
+			static const char* short_weekdays[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+			const std::time_t t = static_cast< std::time_t >( seconds );
+			std::tm tm{ };
+			localtime_s( &tm, &t );
+			if ( tm.tm_hour == 0 && tm.tm_min == 0 )
+				std::snprintf( buffer, size, "%s %d", short_weekdays[ tm.tm_wday ], tm.tm_mday );
+			else
+				format_time( seconds, buffer, size );
+		}
+
+		ImColor mix_color( ImColor a, ImColor b, float t )
+		{
+			return ImColor(
+				a.Value.x + ( b.Value.x - a.Value.x ) * t,
+				a.Value.y + ( b.Value.y - a.Value.y ) * t,
+				a.Value.z + ( b.Value.z - a.Value.z ) * t,
+				1.0f );
+		}
+
+		void add_clipped_text( ImDrawList* dl, ImVec2 pos, ImColor col, const char* text, float max_width )
+		{
+			if ( text == nullptr || text[ 0 ] == '\0' || max_width <= 0.0f )
+				return;
+
+			const float lh = ImGui::GetTextLineHeight( );
+			const ImVec2 pos_max( pos.x + max_width, pos.y + lh );
+			ImGui::PushStyleColor( ImGuiCol_Text, col.Value );
+			ImGui::RenderTextEllipsis( dl, pos, pos_max, pos_max.x, text, nullptr, nullptr );
+			ImGui::PopStyleColor( );
+		}
+
+		int find_program_at( const std::vector< xtream::epg_program_t >& programs, double t )
+		{
+			int lo = 0;
+			int hi = static_cast< int >( programs.size( ) ) - 1;
+
+			while ( lo <= hi )
+			{
+				const int mid = ( lo + hi ) / 2;
+				if ( t < static_cast< double >( programs[ mid ].m_start ) )
+					hi = mid - 1;
+				else if ( t >= static_cast< double >( programs[ mid ].m_stop ) )
+					lo = mid + 1;
+				else
+					return mid;
+			}
+
+			return -1;
+		}
+
+		int find_program_near( const std::vector< xtream::epg_program_t >& programs, double t )
+		{
+			const int at = find_program_at( programs, t );
+			if ( at >= 0 )
+				return at;
+
+			for ( int i = 0; i < static_cast< int >( programs.size( ) ); i++ )
+			{
+				if ( static_cast< double >( programs[ i ].m_start ) >= t )
+					return i;
+			}
+
+			return programs.empty( ) ? -1 : static_cast< int >( programs.size( ) ) - 1;
+		}
+
+		ImVec2 center_of( ImVec2 a, ImVec2 b )
+		{
+			return ImVec2( ( a.x + b.x ) * 0.5f, ( a.y + b.y ) * 0.5f );
+		}
+
+		void draw_scroll_arrow( ImDrawList* dl, ImVec2 center, int direction, ImColor col )
+		{
+			const int cx = static_cast< int >( std::floor( center.x ) );
+			const int cy = static_cast< int >( std::floor( center.y ) );
+
+			for ( int i = 0; i < 4; i++ )
+			{
+				const int span = i * 2 + 1;
+				if ( direction == 0 )
+					px( dl, static_cast< float >( cx - i ), static_cast< float >( cy - 3 + i ), static_cast< float >( span ), 1.0f, col );
+				else if ( direction == 1 )
+					px( dl, static_cast< float >( cx - 3 + i ), static_cast< float >( cy - i ), 1.0f, static_cast< float >( span ), col );
+				else if ( direction == 2 )
+					px( dl, static_cast< float >( cx - ( 3 - i ) ), static_cast< float >( cy - 3 + i ), static_cast< float >( 7 - i * 2 ), 1.0f, col );
+				else
+					px( dl, static_cast< float >( cx - 3 + i ), static_cast< float >( cy - ( 3 - i ) ), 1.0f, static_cast< float >( 7 - i * 2 ), col );
+			}
+		}
+
+		void draw_scrollbar( ImDrawList* dl, bool vertical, ImVec2 a, ImVec2 b, float* value, float max_value, float view_size, float content_size, float step_size, const char* id )
+		{
+			dl->AddRectFilled( a, b, c_face );
+			draw_sunken( dl, a, b );
+
+			ImVec2 dec_a;
+			ImVec2 dec_b;
+			ImVec2 inc_a;
+			ImVec2 inc_b;
+			ImVec2 track_a;
+			ImVec2 track_b;
+
+			if ( vertical )
+			{
+				dec_a = ImVec2( a.x + 1.0f, a.y + 1.0f );
+				dec_b = ImVec2( a.x + scrollbar_size - 1.0f, a.y + scrollbar_size );
+				inc_a = ImVec2( a.x + 1.0f, b.y - scrollbar_size );
+				inc_b = ImVec2( b.x - 1.0f, b.y - 1.0f );
+				track_a = ImVec2( a.x, a.y + scrollbar_size );
+				track_b = ImVec2( b.x, b.y - scrollbar_size );
+			}
+			else
+			{
+				dec_a = ImVec2( a.x + 1.0f, a.y + 1.0f );
+				dec_b = ImVec2( a.x + scrollbar_size, a.y + scrollbar_size - 1.0f );
+				inc_a = ImVec2( b.x - scrollbar_size, a.y + 1.0f );
+				inc_b = ImVec2( b.x - 1.0f, b.y - 1.0f );
+				track_a = ImVec2( a.x + scrollbar_size, a.y );
+				track_b = ImVec2( b.x - scrollbar_size, b.y );
+			}
+
+			ImGui::PushID( id );
+
+			ImGui::SetCursorScreenPos( dec_a );
+			const bool dec_clicked = ImGui::InvisibleButton( "##dec", ImVec2( dec_b.x - dec_a.x, dec_b.y - dec_a.y ) );
+			const bool dec_pressed = ImGui::IsItemActive( );
+			dl->AddRectFilled( dec_a, dec_b, c_face );
+			if ( dec_pressed )
+				draw_sunken( dl, dec_a, dec_b );
+			else
+				draw_raised( dl, dec_a, dec_b );
+			draw_scroll_arrow( dl, center_of( dec_a, dec_b ), vertical ? 0 : 1, max_value > 0.0f ? c_text : c_disabled );
+			if ( dec_clicked )
+				*value -= step_size;
+
+			ImGui::SetCursorScreenPos( inc_a );
+			const bool inc_clicked = ImGui::InvisibleButton( "##inc", ImVec2( inc_b.x - inc_a.x, inc_b.y - inc_a.y ) );
+			const bool inc_pressed = ImGui::IsItemActive( );
+			dl->AddRectFilled( inc_a, inc_b, c_face );
+			if ( inc_pressed )
+				draw_sunken( dl, inc_a, inc_b );
+			else
+				draw_raised( dl, inc_a, inc_b );
+			draw_scroll_arrow( dl, center_of( inc_a, inc_b ), vertical ? 2 : 3, max_value > 0.0f ? c_text : c_disabled );
+			if ( inc_clicked )
+				*value += step_size;
+
+			ImGui::SetCursorScreenPos( track_a );
+			ImGui::SetNextItemAllowOverlap( );
+			const bool track_clicked = ImGui::InvisibleButton( "##track", ImVec2( track_b.x - track_a.x, track_b.y - track_a.y ) );
+
+			const float track_len = vertical ? ( track_b.y - track_a.y ) : ( track_b.x - track_a.x );
+			const float ratio = content_size > view_size ? view_size / content_size : 1.0f;
+			float thumb_len = track_len * ratio;
+			if ( thumb_len < scrollbar_size )
+				thumb_len = scrollbar_size;
+			if ( thumb_len > track_len )
+				thumb_len = track_len;
+
+			const float thumb_offset = max_value > 0.0f ? ( track_len - thumb_len ) * ( *value / max_value ) : 0.0f;
+			const ImVec2 thumb_a = vertical ? ImVec2( track_a.x, track_a.y + thumb_offset ) : ImVec2( track_a.x + thumb_offset, track_a.y );
+			const ImVec2 thumb_b = vertical ? ImVec2( track_b.x, thumb_a.y + thumb_len ) : ImVec2( thumb_a.x + thumb_len, track_b.y );
+
+			ImGui::SetCursorScreenPos( thumb_a );
+			ImGui::InvisibleButton( "##thumb", ImVec2( thumb_b.x - thumb_a.x, thumb_b.y - thumb_a.y ) );
+			const bool thumb_active = ImGui::IsItemActive( );
+
+			if ( thumb_active && max_value > 0.0f )
+			{
+				const ImVec2 delta = ImGui::GetIO( ).MouseDelta;
+				const float move = vertical ? delta.y : delta.x;
+				const float usable = track_len - thumb_len;
+				if ( usable > 0.0f )
+					*value += move * ( max_value / usable );
+			}
+
+			if ( track_clicked && max_value > 0.0f )
+			{
+				const ImVec2 mouse = ImGui::GetIO( ).MousePos;
+				const float click_pos = vertical ? mouse.y : mouse.x;
+				const float thumb_pos = vertical ? thumb_a.y : thumb_a.x;
+				const float thumb_end = vertical ? thumb_b.y : thumb_b.x;
+				if ( click_pos < thumb_pos )
+					*value -= view_size;
+				else if ( click_pos > thumb_end )
+					*value += view_size;
+			}
+
+			*value = std::clamp( *value, 0.0f, max_value );
+
+			dl->AddRectFilled( thumb_a, thumb_b, c_face );
+			draw_raised( dl, thumb_a, thumb_b );
+
+			ImGui::PopID( );
+		}
+
+		void ensure_selection_visible( guide_state_t& st, const std::vector< const xtream::live_stream_t* >& streams, float view_h, double view_span )
+		{
+			if ( st.m_selected_channel < 0 || st.m_selected_channel >= static_cast< int >( streams.size( ) ) )
+				return;
+
+			const float max_scroll = std::max( 0.0f, static_cast< float >( streams.size( ) ) * row_h - view_h );
+			const float row_top = static_cast< float >( st.m_selected_channel ) * row_h;
+			if ( row_top < st.m_scroll_y )
+				st.m_scroll_y = row_top;
+			else if ( row_top + row_h > st.m_scroll_y + view_h )
+				st.m_scroll_y = row_top + row_h - view_h;
+			st.m_scroll_y = std::clamp( st.m_scroll_y, 0.0f, max_scroll );
+
+			if ( st.m_selected_program < 0 )
+				return;
+
+			const std::vector< xtream::epg_program_t >& programs = programs_for( st, streams[ st.m_selected_channel ]->m_stream_id );
+			if ( st.m_selected_program >= static_cast< int >( programs.size( ) ) )
+				return;
+
+			const xtream::epg_program_t& p = programs[ st.m_selected_program ];
+			const double p_start = static_cast< double >( p.m_start );
+			const double p_stop = static_cast< double >( p.m_stop );
+			if ( p_start < st.m_view_start )
+				st.m_view_start = p_start;
+			else if ( p_stop > st.m_view_start + view_span )
+				st.m_view_start = p_stop - view_span;
+		}
+	}
+
+	void sync_session( )
+	{
+		guide_state_t& st = state( );
+		const int session = xtream_service.session( );
+		if ( st.m_session == session )
+			return;
+
+		st.m_session = session;
+		st.m_epg.clear( );
+		st.m_epg_generation++;
+		clear_icons( );
+		player::reset( );
+		st.m_selected_channel = -1;
+		st.m_selected_program = -1;
+		st.m_view_initialized = false;
+		st.m_view_dirty = true;
+		st.m_scroll_y = 0.0f;
+		st.m_epg_min = 0;
+		st.m_epg_max = 0;
+		st.m_focus_search = false;
+		st.m_scroll_to_selection = false;
+		st.m_search[ 0 ] = '\0';
+		st.m_view.clear( );
+	}
+
+	void render( ImVec2 size )
+	{
+		sync_session( );
+		guide_state_t& st = state( );
+
+		const std::vector< xtream::live_stream_t >& all_streams = xtream_service.live_streams( );
+		ImDrawList* dl = ImGui::GetWindowDrawList( );
+		ImGuiIO& io = ImGui::GetIO( );
+		const float lh = ImGui::GetTextLineHeight( );
+		const double now_sec = static_cast< double >( std::time( nullptr ) );
+
+		const ImVec2 area_min = ImGui::GetCursorScreenPos( );
+		const ImVec2 area_max( area_min.x + size.x, area_min.y + size.y );
+
+		const bool show_details = settings.m_show_details;
+		const float details_panel_h = show_details ? details_h : 0.0f;
+		const float search_y = area_min.y + toolbar_h + 2.0f;
+		const float search_h = 22.0f;
+		const float grid_top = search_y + search_h + gap;
+		const float grid_bottom = area_max.y - details_panel_h - ( show_details ? gap : 0.0f );
+
+		const ImVec2 details_a( area_min.x, area_max.y - details_panel_h );
+		const ImVec2 details_b( area_max.x, area_max.y );
+
+		const ImVec2 corner_a( area_min.x, grid_top );
+		const ImVec2 corner_b( area_min.x + channel_col_w, grid_top + ruler_h );
+		const ImVec2 ruler_a( area_min.x + channel_col_w, grid_top );
+		const ImVec2 ruler_b( area_max.x - scrollbar_size, grid_top + ruler_h );
+		const ImVec2 channel_a( area_min.x, grid_top + ruler_h );
+		const ImVec2 channel_b( area_min.x + channel_col_w, grid_bottom - scrollbar_size );
+		const ImVec2 grid_a( area_min.x + channel_col_w, grid_top + ruler_h );
+		const ImVec2 grid_b( area_max.x - scrollbar_size, grid_bottom - scrollbar_size );
+		const ImVec2 vbar_a( area_max.x - scrollbar_size, grid_top + ruler_h );
+		const ImVec2 vbar_b( area_max.x, grid_bottom - scrollbar_size );
+		const ImVec2 hbar_a( area_min.x + channel_col_w, grid_bottom - scrollbar_size );
+		const ImVec2 hbar_b( area_max.x - scrollbar_size, grid_bottom );
+
+		const float grid_view_w = grid_b.x - grid_a.x;
+		const float grid_view_h = grid_b.y - grid_a.y;
+		const float channel_view_h = channel_b.y - channel_a.y;
+
+		double range_start = now_sec - 6.0 * 3600.0;
+		double range_end = now_sec + 18.0 * 3600.0;
+		if ( st.m_epg_min > 0 )
+		{
+			range_start = std::min( range_start, static_cast< double >( st.m_epg_min ) );
+			range_end = std::max( range_end, static_cast< double >( st.m_epg_max ) );
+		}
+
+		float px_per_min = zoom_steps[ st.m_zoom ];
+		double view_span = static_cast< double >( grid_view_w ) / px_per_min * 60.0;
+
+		if ( !st.m_view_initialized )
+		{
+			st.m_view_start = now_sec - view_span * 0.5;
+			st.m_view_initialized = true;
+		}
+
+		const float now_w = 46.0f;
+		const float zoom_w = 24.0f;
+		const float btn_h = 22.0f;
+		const float btn_gap = 4.0f;
+		const float btn_y = area_min.y + ( toolbar_h - btn_h ) * 0.5f;
+		const float plus_x = area_max.x - zoom_w;
+		const float minus_x = plus_x - btn_gap - zoom_w;
+		const float now_btn_x = minus_x - btn_gap - now_w;
+
+		ImGui::SetCursorScreenPos( ImVec2( now_btn_x, btn_y ) );
+		const bool now_clicked = win95::button( "Now", ImVec2( now_w, btn_h ) );
+
+		ImGui::SetCursorScreenPos( ImVec2( minus_x, btn_y ) );
+		const bool zoom_out_clicked = win95::button( "-", ImVec2( zoom_w, btn_h ) );
+
+		ImGui::SetCursorScreenPos( ImVec2( plus_x, btn_y ) );
+		const bool zoom_in_clicked = win95::button( "+", ImVec2( zoom_w, btn_h ) );
+
+		char date_buf[ 64 ]{ };
+		format_date( static_cast< std::int64_t >( now_sec ), date_buf, sizeof( date_buf ) );
+		char title_buf[ 128 ]{ };
+		std::snprintf( title_buf, sizeof( title_buf ), "TV Guide - %s", date_buf );
+		add_clipped_text( dl, ImVec2( area_min.x + 2.0f, std::floor( area_min.y + ( toolbar_h - lh ) * 0.5f ) ), c_text, title_buf, now_btn_x - ( area_min.x + 2.0f ) - 8.0f );
+
+		const float search_x = area_min.x + 2.0f;
+		const float search_w = 260.0f;
+		ImGui::SetCursorScreenPos( ImVec2( search_x, search_y + 1.0f ) );
+		ImGui::SetNextItemWidth( search_w );
+		if ( st.m_focus_search )
+		{
+			ImGui::SetKeyboardFocusHere( );
+			st.m_focus_search = false;
+		}
+		ImGui::PushStyleColor( ImGuiCol_FrameBg, c_field_bg.Value );
+		ImGui::PushStyleColor( ImGuiCol_FrameBgHovered, c_field_bg.Value );
+		ImGui::PushStyleColor( ImGuiCol_FrameBgActive, c_field_bg.Value );
+		ImGui::PushStyleColor( ImGuiCol_Text, c_text.Value );
+		bool search_changed = ImGui::InputTextWithHint( "##channel_search", "Search channels...", st.m_search, sizeof( st.m_search ) );
+		ImGui::PopStyleColor( 4 );
+		draw_sunken( dl, ImGui::GetItemRectMin( ), ImGui::GetItemRectMax( ) );
+
+		ImGui::SetCursorScreenPos( ImVec2( search_x + search_w + 6.0f, search_y + 0.5f ) );
+		if ( win95::button( "Clear", ImVec2( 48.0f, 21.0f ) ) )
+		{
+			st.m_search[ 0 ] = '\0';
+			search_changed = true;
+		}
+
+		if ( search_changed || st.m_view_dirty )
+		{
+			rebuild_view( st, all_streams );
+			st.m_selected_channel = -1;
+			st.m_selected_program = -1;
+			st.m_scroll_y = 0.0f;
+		}
+
+		const std::vector< const xtream::live_stream_t* >& data = st.m_view;
+
+		if ( st.m_search[ 0 ] != '\0' )
+		{
+			char count_buf[ 64 ]{ };
+			std::snprintf( count_buf, sizeof( count_buf ), "%d of %d channels", static_cast< int >( data.size( ) ), static_cast< int >( all_streams.size( ) ) );
+			const float count_x = search_x + search_w + 6.0f + 48.0f + 10.0f;
+			add_clipped_text( dl, ImVec2( count_x, std::floor( search_y + ( search_h - lh ) * 0.5f ) ), c_disabled, count_buf, area_max.x - count_x - 4.0f );
+		}
+
+		const bool popup_open = ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel );
+		const bool nav_allowed = !popup_open && !io.WantTextInput;
+
+		int zoom_delta = 0;
+		if ( zoom_in_clicked )
+			zoom_delta = 1;
+		else if ( zoom_out_clicked )
+			zoom_delta = -1;
+
+		bool go_now = now_clicked;
+		if ( nav_allowed )
+		{
+			if ( zoom_delta == 0 )
+			{
+				if ( ImGui::IsKeyPressed( ImGuiKey_Equal ) || ImGui::IsKeyPressed( ImGuiKey_KeypadAdd ) )
+					zoom_delta = 1;
+				else if ( ImGui::IsKeyPressed( ImGuiKey_Minus ) || ImGui::IsKeyPressed( ImGuiKey_KeypadSubtract ) )
+					zoom_delta = -1;
+			}
+			if ( ImGui::IsKeyPressed( ImGuiKey_Home ) )
+				go_now = true;
+		}
+
+		if ( zoom_delta != 0 )
+		{
+			const int new_zoom = std::clamp( st.m_zoom + zoom_delta, 0, static_cast< int >( IM_ARRAYSIZE( zoom_steps ) ) - 1 );
+			if ( new_zoom != st.m_zoom )
+			{
+				const double center_time = st.m_view_start + view_span * 0.5;
+				st.m_zoom = new_zoom;
+				px_per_min = zoom_steps[ st.m_zoom ];
+				view_span = static_cast< double >( grid_view_w ) / px_per_min * 60.0;
+				st.m_view_start = center_time - view_span * 0.5;
+			}
+		}
+
+		if ( go_now )
+			st.m_view_start = now_sec - view_span * 0.5;
+
+		const double max_view_offset = std::max( 0.0, ( range_end - range_start ) - view_span );
+		st.m_view_start = range_start + std::clamp( st.m_view_start - range_start, 0.0, max_view_offset );
+
+		const float channel_content_h = static_cast< float >( data.size( ) ) * row_h;
+		const float max_scroll_y = std::max( 0.0f, channel_content_h - channel_view_h );
+		st.m_scroll_y = std::clamp( st.m_scroll_y, 0.0f, max_scroll_y );
+
+		if ( st.m_selected_channel >= static_cast< int >( data.size( ) ) )
+		{
+			st.m_selected_channel = -1;
+			st.m_selected_program = -1;
+		}
+		else if ( st.m_selected_channel >= 0 )
+		{
+			const std::vector< xtream::epg_program_t >& programs = programs_for( st, data[ st.m_selected_channel ]->m_stream_id );
+			if ( st.m_selected_program >= static_cast< int >( programs.size( ) ) )
+				st.m_selected_program = -1;
+		}
+
+		if ( st.m_scroll_to_selection )
+		{
+			ensure_selection_visible( st, data, channel_view_h, view_span );
+			st.m_scroll_to_selection = false;
+		}
+
+		const bool window_hovered = ImGui::IsWindowHovered( );
+		const ImVec2 mouse = io.MousePos;
+		ImVec2 player_min{ };
+		ImVec2 player_max{ };
+		const bool player_open = player::overlay_rect( grid_a, grid_b, player_min, player_max );
+		const bool mouse_over_player = player_open && mouse.x >= player_min.x && mouse.x <= player_max.x && mouse.y >= player_min.y && mouse.y <= player_max.y;
+
+		if ( window_hovered && !mouse_over_player && ImGui::IsMouseHoveringRect( ImVec2( area_min.x, grid_top ), ImVec2( area_max.x, grid_bottom ), false ) )
+		{
+			if ( io.KeyShift )
+				st.m_view_start -= static_cast< double >( io.MouseWheel ) * view_span * 0.15;
+			else
+				st.m_scroll_y -= io.MouseWheel * row_h * 2.0f;
+
+			if ( io.MouseWheelH != 0.0f )
+				st.m_view_start -= static_cast< double >( io.MouseWheelH ) * view_span * 0.15;
+		}
+
+		bool selection_moved = false;
+		if ( nav_allowed && !data.empty( ) )
+		{
+			const bool left = ImGui::IsKeyPressed( ImGuiKey_LeftArrow );
+			const bool right = ImGui::IsKeyPressed( ImGuiKey_RightArrow );
+			const bool up = ImGui::IsKeyPressed( ImGuiKey_UpArrow );
+			const bool down = ImGui::IsKeyPressed( ImGuiKey_DownArrow );
+
+			if ( ( left || right || up || down ) && ( st.m_selected_channel < 0 || st.m_selected_program < 0 ) )
+			{
+				st.m_selected_channel = 0;
+				st.m_selected_program = find_program_near( programs_for( st, data[ 0 ]->m_stream_id ), now_sec );
+				selection_moved = true;
+			}
+
+			if ( st.m_selected_channel >= 0 && st.m_selected_channel < static_cast< int >( data.size( ) ) )
+			{
+				const std::vector< xtream::epg_program_t >& programs = programs_for( st, data[ st.m_selected_channel ]->m_stream_id );
+
+				if ( left && st.m_selected_program > 0 )
+				{
+					st.m_selected_program--;
+					selection_moved = true;
+				}
+				if ( right && st.m_selected_program + 1 < static_cast< int >( programs.size( ) ) )
+				{
+					st.m_selected_program++;
+					selection_moved = true;
+				}
+				if ( ( up || down ) && st.m_selected_program >= 0 && st.m_selected_program < static_cast< int >( programs.size( ) ) )
+				{
+					const int target_channel = st.m_selected_channel + ( up ? -1 : 1 );
+					if ( target_channel >= 0 && target_channel < static_cast< int >( data.size( ) ) )
+					{
+						const xtream::epg_program_t& current = programs[ st.m_selected_program ];
+						const double t = ( static_cast< double >( current.m_start ) + static_cast< double >( current.m_stop ) ) * 0.5;
+						st.m_selected_channel = target_channel;
+						st.m_selected_program = find_program_near( programs_for( st, data[ target_channel ]->m_stream_id ), t );
+						selection_moved = true;
+					}
+				}
+			}
+		}
+
+		if ( selection_moved )
+			ensure_selection_visible( st, data, channel_view_h, view_span );
+
+		const bool left_click = window_hovered && !mouse_over_player && ImGui::IsMouseClicked( 0 );
+
+		if ( left_click && !data.empty( ) && ImGui::IsMouseHoveringRect( channel_a, channel_b, false ) )
+		{
+			const int row = static_cast< int >( std::floor( ( mouse.y - channel_a.y + st.m_scroll_y ) / row_h ) );
+			if ( row >= 0 && row < static_cast< int >( data.size( ) ) )
+			{
+				st.m_selected_channel = row;
+				st.m_selected_program = find_program_near( programs_for( st, data[ row ]->m_stream_id ), now_sec );
+				player::open( *data[ row ] );
+			}
+		}
+
+		if ( left_click && !data.empty( ) && ImGui::IsMouseHoveringRect( grid_a, grid_b, false ) )
+		{
+			const int row = static_cast< int >( std::floor( ( mouse.y - grid_a.y + st.m_scroll_y ) / row_h ) );
+			const double click_time = st.m_view_start + ( static_cast< double >( mouse.x - grid_a.x ) / px_per_min ) * 60.0;
+			if ( row >= 0 && row < static_cast< int >( data.size( ) ) )
+			{
+				const std::vector< xtream::epg_program_t >& programs = programs_for( st, data[ row ]->m_stream_id );
+				const int program = find_program_at( programs, click_time );
+				if ( program >= 0 )
+				{
+					st.m_selected_channel = row;
+					st.m_selected_program = program;
+				}
+			}
+		}
+
+		st.m_scroll_y = std::clamp( st.m_scroll_y, 0.0f, max_scroll_y );
+		st.m_view_start = range_start + std::clamp( st.m_view_start - range_start, 0.0, max_view_offset );
+
+		float scroll_value = st.m_scroll_y;
+		draw_scrollbar( dl, true, vbar_a, vbar_b, &scroll_value, max_scroll_y, channel_view_h, channel_content_h, row_h, "##vscroll" );
+		st.m_scroll_y = std::clamp( scroll_value, 0.0f, max_scroll_y );
+
+		float h_value = static_cast< float >( st.m_view_start - range_start );
+		draw_scrollbar( dl, false, hbar_a, hbar_b, &h_value, static_cast< float >( max_view_offset ), static_cast< float >( view_span ), static_cast< float >( range_end - range_start ), 900.0f, "##hscroll" );
+		st.m_view_start = range_start + std::clamp( static_cast< double >( h_value ), 0.0, max_view_offset );
+
+		const int first_row = std::max( 0, static_cast< int >( std::floor( st.m_scroll_y / row_h ) ) );
+		const int last_row = std::min( static_cast< int >( data.size( ) ) - 1, static_cast< int >( std::ceil( ( st.m_scroll_y + grid_view_h ) / row_h ) ) );
+
+		int visible_total = 0;
+		int visible_done = 0;
+		for ( int row = first_row; row <= last_row; row++ )
+		{
+			const xtream::live_stream_t& stream = *data[ row ];
+			request_epg( stream );
+			visible_total++;
+
+			const epg_channel_t* entry = find_epg( st, stream.m_stream_id );
+			if ( entry != nullptr && entry->m_state >= 2 )
+				visible_done++;
+		}
+
+		if ( visible_total > 0 && visible_done < visible_total )
+		{
+			char epg_status[ 64 ]{ };
+			std::snprintf( epg_status, sizeof( epg_status ), "Loading guide %d/%d", visible_done, visible_total );
+			const ImVec2 status_size = ImGui::CalcTextSize( epg_status );
+			const float status_x = std::max( area_min.x + 2.0f, now_btn_x - 10.0f - status_size.x );
+			dl->AddText( ImVec2( std::floor( status_x ), std::floor( area_min.y + ( toolbar_h - lh ) * 0.5f ) ), c_disabled, epg_status );
+		}
+
+		const ImColor grid_minor = mix_color( c_field_bg, c_text, 0.16f );
+		const ImColor grid_major = mix_color( c_field_bg, c_text, 0.32f );
+		const ImColor row_separator = mix_color( c_face, c_text, 0.18f );
+		const ImColor separator_line = mix_color( c_face, c_text, 0.45f );
+		const ImColor now_color( 220.0f / 255.0f, 40.0f / 255.0f, 40.0f / 255.0f, 1.0f );
+
+		const double view_end = st.m_view_start + view_span;
+		const double first_tick = std::ceil( st.m_view_start / 1800.0 ) * 1800.0;
+
+		dl->AddRectFilled( corner_a, corner_b, c_face );
+		dl->AddRectFilled( ruler_a, ruler_b, c_face );
+		dl->AddRectFilled( ImVec2( ruler_b.x, grid_top ), ImVec2( area_max.x, grid_top + ruler_h ), c_face );
+		dl->AddRectFilled( ImVec2( area_min.x, hbar_a.y ), ImVec2( area_min.x + channel_col_w, grid_bottom ), c_face );
+
+		draw_raised( dl, corner_a, corner_b );
+		draw_raised( dl, ruler_a, ruler_b );
+		add_clipped_text( dl, ImVec2( corner_a.x + 8.0f, std::floor( corner_a.y + ( ruler_h - lh ) * 0.5f ) ), c_text, "Channel", channel_col_w - 16.0f );
+
+		dl->PushClipRect( ruler_a, ruler_b, true );
+		for ( double tick = first_tick; tick < view_end; tick += 1800.0 )
+		{
+			const float x = grid_a.x + static_cast< float >( ( tick - st.m_view_start ) / 60.0 * px_per_min );
+			if ( x < ruler_a.x || x > ruler_b.x )
+				continue;
+
+			const std::time_t t = static_cast< std::time_t >( tick );
+			std::tm tm{ };
+			localtime_s( &tm, &t );
+			if ( tm.tm_min == 0 )
+			{
+				const float lx = std::floor( x );
+				px( dl, lx, ruler_a.y + 2.0f, 1.0f, ruler_h - 4.0f, c_shadow );
+				char label[ 32 ]{ };
+				format_ruler_label( static_cast< std::int64_t >( tick ), label, sizeof( label ) );
+				dl->AddText( ImVec2( std::floor( lx + 4.0f ), std::floor( ruler_a.y + ( ruler_h - lh ) * 0.5f ) ), c_text, label );
+			}
+		}
+
+		const float now_x = grid_a.x + static_cast< float >( ( now_sec - st.m_view_start ) / 60.0 * px_per_min );
+		if ( now_x >= grid_a.x && now_x <= grid_b.x )
+		{
+			const float nx = std::floor( now_x );
+			for ( int i = 0; i < 4; i++ )
+				px( dl, nx - 3.0f + static_cast< float >( i ), ruler_b.y - 5.0f + static_cast< float >( i ), 7.0f - static_cast< float >( i * 2 ), 1.0f, now_color );
+		}
+		dl->PopClipRect( );
+
+		dl->AddRectFilled( channel_a, channel_b, c_face );
+		dl->AddRectFilled( grid_a, grid_b, c_field_bg );
+
+		dl->PushClipRect( channel_a, channel_b, true );
+		for ( int row = first_row; row <= last_row; row++ )
+		{
+			const xtream::live_stream_t& ch = *data[ row ];
+			const float ry = channel_a.y + static_cast< float >( row ) * row_h - st.m_scroll_y;
+			const float sep_y = std::floor( ry + row_h - 1.0f );
+			px( dl, channel_a.x + 4.0f, sep_y, ( channel_b.x - channel_a.x ) - 8.0f, 1.0f, row_separator );
+
+			if ( row == st.m_selected_channel )
+				px( dl, channel_a.x + 2.0f, ry + 2.0f, 3.0f, row_h - 4.0f, c_select );
+
+			const ImVec2 logo_a( channel_a.x + 36.0f, ry + ( row_h - 26.0f ) * 0.5f );
+			const ImVec2 logo_b( logo_a.x + 26.0f, logo_a.y + 26.0f );
+			dl->AddRectFilled( logo_a, logo_b, c_field_bg );
+			draw_sunken( dl, logo_a, logo_b );
+
+			const icon_view_t icon = get_icon( ch.m_icon );
+			if ( icon.m_texture != 0 && icon.m_width > 0 && icon.m_height > 0 )
+			{
+				const ImVec2 inner_a( logo_a.x + 2.0f, logo_a.y + 2.0f );
+				const ImVec2 inner_b( logo_b.x - 2.0f, logo_b.y - 2.0f );
+				const float inner_w = inner_b.x - inner_a.x;
+				const float inner_h = inner_b.y - inner_a.y;
+				const float scale_x = inner_w / static_cast< float >( icon.m_width );
+				const float scale_y = inner_h / static_cast< float >( icon.m_height );
+				const float scale = scale_x < scale_y ? scale_x : scale_y;
+				const float draw_w = static_cast< float >( icon.m_width ) * scale;
+				const float draw_h = static_cast< float >( icon.m_height ) * scale;
+				const ImVec2 img_a( inner_a.x + ( inner_w - draw_w ) * 0.5f, inner_a.y + ( inner_h - draw_h ) * 0.5f );
+				dl->AddImage( ImTextureRef( icon.m_texture ), img_a, ImVec2( img_a.x + draw_w, img_a.y + draw_h ) );
+			}
+			else
+			{
+				const char initial[ 2 ] = { ch.m_name.empty( ) ? '?' : ch.m_name[ 0 ], '\0' };
+				const ImVec2 initial_size = ImGui::CalcTextSize( initial );
+				dl->AddText( ImVec2( std::floor( logo_a.x + ( 26.0f - initial_size.x ) * 0.5f ), std::floor( logo_a.y + ( 26.0f - initial_size.y ) * 0.5f ) ), c_text, initial );
+			}
+
+			char number_buf[ 16 ]{ };
+			std::snprintf( number_buf, sizeof( number_buf ), "%d", ch.m_num > 0 ? ch.m_num : row + 1 );
+			const ImVec2 number_size = ImGui::CalcTextSize( number_buf );
+			dl->AddText( ImVec2( std::floor( channel_a.x + 30.0f - number_size.x ), std::floor( ry + ( row_h - number_size.y ) * 0.5f ) ), c_text, number_buf );
+
+			add_clipped_text( dl, ImVec2( channel_a.x + 68.0f, std::floor( ry + ( row_h - lh ) * 0.5f ) ), c_text, ch.m_name.c_str( ), channel_b.x - channel_a.x - 68.0f - 8.0f );
+		}
+		dl->PopClipRect( );
+
+		dl->PushClipRect( grid_a, grid_b, true );
+		for ( double tick = first_tick; tick < view_end; tick += 1800.0 )
+		{
+			const float x = grid_a.x + static_cast< float >( ( tick - st.m_view_start ) / 60.0 * px_per_min );
+			if ( x < grid_a.x || x > grid_b.x )
+				continue;
+
+			const std::time_t t = static_cast< std::time_t >( tick );
+			std::tm tm{ };
+			localtime_s( &tm, &t );
+			px( dl, std::floor( x ), grid_a.y, 1.0f, grid_view_h, tm.tm_min == 0 ? grid_major : grid_minor );
+		}
+
+		for ( int row = first_row; row <= last_row; row++ )
+		{
+			const float y = grid_a.y + static_cast< float >( row ) * row_h - st.m_scroll_y;
+			px( dl, grid_a.x, std::floor( y ), grid_view_w, 1.0f, grid_minor );
+		}
+
+		if ( data.empty( ) )
+		{
+			const char* message = st.m_search[ 0 ] != '\0' ? "No channels match your search" : "No channels available";
+			const ImVec2 message_size = ImGui::CalcTextSize( message );
+			dl->AddText( ImVec2( std::floor( grid_a.x + ( grid_view_w - message_size.x ) * 0.5f ), std::floor( grid_a.y + ( grid_view_h - message_size.y ) * 0.5f ) ), c_disabled, message );
+		}
+
+		const float block_h = row_h - 6.0f;
+		for ( int row = first_row; row <= last_row; row++ )
+		{
+			const xtream::live_stream_t& ch = *data[ row ];
+			const std::vector< xtream::epg_program_t >& programs = programs_for( st, ch.m_stream_id );
+			const float ry = grid_a.y + static_cast< float >( row ) * row_h - st.m_scroll_y;
+			const float block_y = ry + 3.0f;
+
+			if ( programs.empty( ) )
+			{
+				const epg_channel_t* entry = find_epg( st, ch.m_stream_id );
+				if ( entry != nullptr && entry->m_state == 1 )
+				{
+					add_clipped_text( dl, ImVec2( grid_a.x + 8.0f, std::floor( ry + ( row_h - lh ) * 0.5f ) ), c_disabled, "Loading guide...", grid_view_w - 16.0f );
+					continue;
+				}
+
+				const ImVec2 ba( grid_a.x + 1.0f, block_y );
+				const ImVec2 bb( grid_b.x - 1.0f, block_y + block_h );
+				dl->AddRectFilled( ba, bb, c_face );
+				draw_raised( dl, ba, bb );
+				add_clipped_text( dl, ImVec2( std::floor( ba.x + 8.0f ), std::floor( block_y + ( block_h - lh ) * 0.5f ) ), c_disabled, "No guide data", grid_view_w - 16.0f );
+				continue;
+			}
+
+			for ( int pi = 0; pi < static_cast< int >( programs.size( ) ); pi++ )
+			{
+				const xtream::epg_program_t& p = programs[ pi ];
+				const double p_start = static_cast< double >( p.m_start );
+				const double p_stop = static_cast< double >( p.m_stop );
+				if ( p_stop <= st.m_view_start )
+					continue;
+				if ( p_start >= view_end )
+					break;
+
+				const float bx0 = grid_a.x + static_cast< float >( ( p_start - st.m_view_start ) / 60.0 * px_per_min );
+				const float bx1 = grid_a.x + static_cast< float >( ( p_stop - st.m_view_start ) / 60.0 * px_per_min );
+				const ImVec2 ba( bx0 + 1.0f, block_y );
+				const ImVec2 bb( bx1 - 1.0f, block_y + block_h );
+				if ( bb.x <= ba.x + 2.0f )
+					continue;
+
+				const bool selected = row == st.m_selected_channel && pi == st.m_selected_program;
+				const bool past = p_stop <= now_sec;
+				const ImColor bg = selected ? c_select : c_face;
+				const ImColor fg = selected ? c_select_text : ( past ? c_disabled : c_text );
+
+				dl->AddRectFilled( ba, bb, bg );
+				draw_raised( dl, ba, bb );
+
+				const float text_x = std::max( ba.x + 4.0f, grid_a.x + 4.0f );
+				const float text_w = ( bb.x - 4.0f ) - text_x;
+				add_clipped_text( dl, ImVec2( std::floor( text_x ), std::floor( block_y + ( block_h - lh ) * 0.5f ) ), fg, p.m_title.c_str( ), text_w );
+			}
+		}
+
+		if ( now_x >= grid_a.x && now_x <= grid_b.x )
+			px( dl, std::floor( now_x ) - 1.0f, grid_a.y, 2.0f, grid_view_h, now_color );
+		dl->PopClipRect( );
+
+		px( dl, grid_a.x, grid_a.y, 1.0f, grid_view_h, separator_line );
+		draw_sunken( dl, ImVec2( channel_a.x, channel_a.y ), grid_b );
+
+		if ( show_details )
+		{
+			dl->AddRectFilled( details_a, details_b, c_face );
+			draw_sunken( dl, details_a, details_b );
+
+			const xtream::live_stream_t* selected_channel = nullptr;
+			const xtream::epg_program_t* selected_program = nullptr;
+			if ( st.m_selected_channel >= 0 && st.m_selected_channel < static_cast< int >( data.size( ) ) )
+			{
+				selected_channel = data[ st.m_selected_channel ];
+				const std::vector< xtream::epg_program_t >& programs = programs_for( st, selected_channel->m_stream_id );
+				if ( st.m_selected_program >= 0 && st.m_selected_program < static_cast< int >( programs.size( ) ) )
+					selected_program = &programs[ st.m_selected_program ];
+			}
+
+			if ( selected_channel != nullptr && selected_program != nullptr )
+			{
+				const float text_x = details_a.x + 10.0f;
+				const float text_w = ( details_b.x - details_a.x ) - 20.0f;
+				add_clipped_text( dl, ImVec2( text_x, details_a.y + 7.0f ), c_text, selected_program->m_title.c_str( ), text_w );
+
+				char range_buf[ 64 ]{ };
+				format_time_range( selected_program->m_start, selected_program->m_stop, range_buf, sizeof( range_buf ) );
+				char meta_buf[ 192 ]{ };
+				std::snprintf( meta_buf, sizeof( meta_buf ), "%s  -  %s", selected_channel->m_name.c_str( ), range_buf );
+				add_clipped_text( dl, ImVec2( text_x, details_a.y + 7.0f + lh + 3.0f ), c_text, meta_buf, text_w );
+
+				add_clipped_text( dl, ImVec2( text_x, details_a.y + 7.0f + ( lh + 3.0f ) * 2.0f ), c_disabled, selected_program->m_description.c_str( ), text_w );
+			}
+			else
+			{
+				dl->AddText( ImVec2( details_a.x + 10.0f, std::floor( details_a.y + ( details_h - lh ) * 0.5f ) ), c_disabled, "Select a program to view details" );
+			}
+		}
+
+		player::render_overlay( grid_a, grid_b );
+	}
+
+	int selected_stream_id( )
+	{
+		sync_session( );
+		if ( xtream_service.login_state( ) != e_login_state::login_state_logged_in )
+			return -1;
+
+		const guide_state_t& st = state( );
+		if ( st.m_selected_channel < 0 || st.m_selected_channel >= static_cast< int >( st.m_view.size( ) ) )
+			return -1;
+
+		return st.m_view[ st.m_selected_channel ]->m_stream_id;
+	}
+
+	void select_stream( int stream_id )
+	{
+		sync_session( );
+		guide_state_t& st = state( );
+		const std::vector< xtream::live_stream_t >& all_streams = xtream_service.live_streams( );
+		if ( stream_id <= 0 || all_streams.empty( ) )
+			return;
+
+		bool exists = false;
+		for ( const xtream::live_stream_t& stream : all_streams )
+		{
+			if ( stream.m_stream_id == stream_id )
+			{
+				exists = true;
+				break;
+			}
+		}
+		if ( !exists )
+			return;
+
+		bool in_view = false;
+		if ( !st.m_view_dirty )
+		{
+			for ( const xtream::live_stream_t* stream : st.m_view )
+			{
+				if ( stream->m_stream_id == stream_id )
+				{
+					in_view = true;
+					break;
+				}
+			}
+		}
+
+		if ( !in_view )
+		{
+			st.m_search[ 0 ] = '\0';
+			rebuild_view( st, all_streams );
+		}
+
+		int row = -1;
+		for ( int i = 0; i < static_cast< int >( st.m_view.size( ) ); i++ )
+		{
+			if ( st.m_view[ i ]->m_stream_id == stream_id )
+			{
+				row = i;
+				break;
+			}
+		}
+		if ( row < 0 )
+			return;
+
+		const double now_sec = static_cast< double >( std::time( nullptr ) );
+		st.m_selected_channel = row;
+		st.m_selected_program = find_program_near( programs_for( st, stream_id ), now_sec );
+		st.m_scroll_to_selection = true;
+	}
+
+	void focus_search( )
+	{
+		state( ).m_focus_search = true;
+	}
+
+	void refresh_epg( )
+	{
+		guide_state_t& st = state( );
+		st.m_epg_generation++;
+		st.m_epg.clear( );
+		st.m_epg_min = 0;
+		st.m_epg_max = 0;
+		st.m_selected_program = -1;
+	}
+}

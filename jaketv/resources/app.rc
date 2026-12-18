@@ -1,0 +1,4 @@
+#include "../src/app_resource.hpp"
+
+IDI_APP_ICON ICON "app.ico"
+IDR_APP_ICON RCDATA "app_icon.png"
