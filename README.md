@@ -71,17 +71,6 @@ The output is `jaketv\x64\Release\jaketv.exe`. Vcpkg deploys the runtime DLLs ne
 
 ### Build the installer
 
-```powershell
-powershell -ExecutionPolicy Bypass -File installer\build.ps1 -Notes "What's new in this release"
-```
-
-Outputs:
-
-- `installer\Output\JakeTV-Setup-<version>.exe`
-- `installer\Output\latest.json` — update manifest containing version, download URL, SHA-256, size, and release notes
-
-The build script checks that all required runtime DLLs are present before compiling the installer. Useful parameters: `-Configuration`, `-PlatformToolset`, `-Notes`, and `-SkipBuild`.
-
 ## Updates and Releases
 
 JakeTV checks `https://github.com/jakehvh/JakeTV/releases/latest/download/latest.json` after startup login. The check is silent on failure; **Help → Check for Updates...** reports errors and supports retry. When a newer version is found, the dialog shows the release notes and a **Download** button that opens the installer URL in your browser. Set the `JAKETV_UPDATE_URL` environment variable to override the manifest URL for testing or self-hosted releases.
