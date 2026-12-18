@@ -73,10 +73,40 @@ if (Test-Path $staging)
 }
 New-Item -ItemType Directory -Path $staging | Out-Null
 
-Copy-Item $exePath $staging
-Get-ChildItem -Path $outputDir -Filter "*.dll" -File | ForEach-Object {
-	Copy-Item $_.FullName $staging
-}
+	Copy-Item $exePath $staging
+	Get-ChildItem -Path $outputDir -Filter "*.dll" -File | ForEach-Object {
+		Copy-Item $_.FullName $staging
+	}
+
+	if ($Configuration -eq "Debug")
+	{
+		$requiredDlls = @("avcodec-62.dll", "avformat-62.dll", "avutil-60.dll", "libcurl-d.dll", "swresample-6.dll", "swscale-9.dll", "zd.dll")
+		$vcpkgBin = Join-Path $root "vcpkg_installed\x64-windows\debug\bin"
+	}
+	else
+	{
+		$requiredDlls = @("avcodec-62.dll", "avformat-62.dll", "avutil-60.dll", "libcurl.dll", "swresample-6.dll", "swscale-9.dll", "z.dll")
+		$vcpkgBin = Join-Path $root "vcpkg_installed\x64-windows\bin"
+	}
+	foreach ($dll in $requiredDlls)
+	{
+		$stagedDll = Join-Path $staging $dll
+		if (-not (Test-Path $stagedDll))
+		{
+			$sourceDll = Join-Path $vcpkgBin $dll
+			if (Test-Path $sourceDll)
+			{
+				Copy-Item $sourceDll $staging
+			}
+		}
+	}
+	foreach ($dll in $requiredDlls)
+	{
+		if (-not (Test-Path (Join-Path $staging $dll)))
+		{
+			throw "Missing runtime DLL: $dll"
+		}
+	}
 
 if ($vswhere)
 {
