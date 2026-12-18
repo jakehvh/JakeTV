@@ -5,13 +5,16 @@
 #include "menu.hpp"
 #include "guide.hpp"
 #include "player.hpp"
-#include "../core/account_store.hpp"
-#include "../core/app_icon.hpp"
-#include "../core/icon_cache.hpp"
-#include "../core/media_player.hpp"
-#include "../core/update_checker.hpp"
+#include "../core/account_store/account_store.hpp"
+#include "../core/app_icon/app_icon.hpp"
+#include "../core/epg_cache/epg_cache.hpp"
+#include "../core/favorites_store/favorites_store.hpp"
+#include "../core/icon_cache/icon_cache.hpp"
+#include "../core/live_state_store/live_state_store.hpp"
+#include "../core/media_player/media_player.hpp"
+#include "../core/update_checker/update_checker.hpp"
 #include "win95/win95.hpp"
-#include "../core/xtream_service.hpp"
+#include "../core/xtream_service/xtream_service.hpp"
 #include "../utils/dependencies/config/config.hpp"
 #include "../utils/dependencies/imgui/imgui_internal.h"
 #include "../version.hpp"
@@ -505,6 +508,48 @@ namespace jaketv::menu
 			return "System";
 		}
 
+		int hex_digit( char c )
+		{
+			if ( c >= '0' && c <= '9' )
+				return c - '0';
+			if ( c >= 'a' && c <= 'f' )
+				return c - 'a' + 10;
+			if ( c >= 'A' && c <= 'F' )
+				return c - 'A' + 10;
+
+			return -1;
+		}
+
+		bool parse_hex_color( const std::string& text, float col[ 4 ] )
+		{
+			if ( text.size( ) != 7 || text[ 0 ] != '#' )
+				return false;
+
+			int digits[ 6 ]{ };
+			for ( int i = 0; i < 6; i++ )
+			{
+				digits[ i ] = hex_digit( text[ static_cast< std::size_t >( i + 1 ) ] );
+				if ( digits[ i ] < 0 )
+					return false;
+			}
+
+			col[ 0 ] = static_cast< float >( digits[ 0 ] * 16 + digits[ 1 ] ) / 255.0f;
+			col[ 1 ] = static_cast< float >( digits[ 2 ] * 16 + digits[ 3 ] ) / 255.0f;
+			col[ 2 ] = static_cast< float >( digits[ 4 ] * 16 + digits[ 5 ] ) / 255.0f;
+			col[ 3 ] = 1.0f;
+			return true;
+		}
+
+		std::string format_hex_color( const float col[ 4 ] )
+		{
+			const int r = static_cast< int >( std::lround( std::clamp( col[ 0 ], 0.0f, 1.0f ) * 255.0f ) );
+			const int g = static_cast< int >( std::lround( std::clamp( col[ 1 ], 0.0f, 1.0f ) * 255.0f ) );
+			const int b = static_cast< int >( std::lround( std::clamp( col[ 2 ], 0.0f, 1.0f ) * 255.0f ) );
+			char buffer[ 8 ]{ };
+			std::snprintf( buffer, sizeof( buffer ), "#%02X%02X%02X", r, g, b );
+			return std::string( buffer );
+		}
+
 		void load_settings( )
 		{
 			c_config config( "settings.json" );
@@ -517,17 +562,13 @@ namespace jaketv::menu
 
 			settings.m_always_on_top = config.get_bool( "always_on_top", false );
 			settings.m_show_details = config.get_bool( "show_details", true );
+			settings.m_epg_multithreaded = config.get_bool( "epg_multithreaded", true );
+			settings.m_hardware_decoding = config.get_bool( "hardware_decoding", true );
+			settings.m_volume = static_cast< float >( std::clamp( config.get_int( "volume", 80 ), 0, 100 ) ) / 100.0f;
+			settings.m_muted = config.get_bool( "muted", false );
+			settings.m_player_mode = std::clamp( config.get_int( "player_mode", 0 ), 0, 2 );
+			parse_hex_color( config.get_string( "accent_color" ), settings.m_accent_col );
 			settings.m_theme_dirty = true;
-		}
-
-		void save_settings( )
-		{
-			c_config config( "settings.json" );
-			config.clear( );
-			config.set_int( "theme", static_cast< int >( settings.m_theme_preference ) );
-			config.set_bool( "always_on_top", settings.m_always_on_top );
-			config.set_bool( "show_details", settings.m_show_details );
-			config.save( );
 		}
 
 		void cycle_theme_preference( )
@@ -730,6 +771,9 @@ namespace jaketv::menu
 			ImGui::SetCursorScreenPos( ImVec2( x, btn_y ) );
 			if ( win95::button( "Remove", ImVec2( remove_w, btn_h ) ) && accounts_dialog.m_selected >= 0 && accounts_dialog.m_selected < count )
 			{
+				favorites_store.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
+				live_state_store.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
+				epg_cache.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
 				account_store.remove( accounts_dialog.m_selected );
 				const int new_count = static_cast< int >( account_store.profiles( ).size( ) );
 				if ( accounts_dialog.m_selected >= new_count )
@@ -1026,7 +1070,7 @@ namespace jaketv::menu
 			const float theme_btn_h = 23.0f;
 			const float check_h = std::max( 13.0f, lh ) + 4.0f;
 			const float dlg_w = 340.0f;
-			const float dlg_h = 28.0f + padding + theme_btn_h + 6.0f + lh + 10.0f + check_h + 4.0f + check_h + 16.0f + 23.0f + padding;
+			const float dlg_h = 28.0f + padding + theme_btn_h + 6.0f + lh + 10.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + check_h + 16.0f + 23.0f + padding;
 			ImVec2 wp{ };
 			ImVec2 ws{ };
 			begin_dialog( "##settings_dialog", "Settings", ImVec2( dlg_w, dlg_h ), wp, ws );
@@ -1046,6 +1090,15 @@ namespace jaketv::menu
 			dl->AddText( ImVec2( left, y ), win95::c_disabled, "Click to cycle System, Dark, and Light." );
 			y += lh + 10.0f;
 
+			dl->AddText( ImVec2( left, std::floor( y + ( check_h - lh ) * 0.5f ) ), win95::c_text, "Accent color" );
+			ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - check_h, y ) );
+			if ( win95::color_edit( "Accent color", settings.m_accent_col, false, false, false ) )
+			{
+				settings.m_accent_col[ 3 ] = 1.0f;
+				save_settings( );
+			}
+			y += check_h + 4.0f;
+
 			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
 			if ( win95::checkbox( "Always on top", &settings.m_always_on_top ) )
 			{
@@ -1057,6 +1110,19 @@ namespace jaketv::menu
 			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
 			if ( win95::checkbox( "Show guide details", &settings.m_show_details ) )
 				save_settings( );
+			y += check_h + 4.0f;
+
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::checkbox( "Multithreaded EPG loading", &settings.m_epg_multithreaded ) )
+				save_settings( );
+			y += check_h + 4.0f;
+
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::checkbox( "Hardware decoding (D3D11VA)", &settings.m_hardware_decoding ) )
+			{
+				media_player.set_hardware_decoding( settings.m_hardware_decoding );
+				save_settings( );
+			}
 
 			const float btn_h = 23.0f;
 			const float close_w = 76.0f;
@@ -1082,6 +1148,7 @@ namespace jaketv::menu
 				"Esc - Exit fullscreen or fill mode",
 				"Double-click video - Toggle fullscreen",
 				"Click mini player video - Enter fill mode",
+				"I - Toggle diagnostics overlay",
 				"",
 				"Guide channels",
 				"Click channel - Open in player"
@@ -1459,6 +1526,7 @@ namespace jaketv::menu
 
 			if ( action == action_log_out )
 			{
+				epg_cache.flush( );
 				player::reset( );
 				xtream_service.logout( );
 				return;
@@ -1587,6 +1655,7 @@ namespace jaketv::menu
 
 			if ( action == action_clear_cache )
 			{
+				epg_cache.clear( );
 				clear_icons( );
 				guide::refresh_epg( );
 				return;
@@ -1639,10 +1708,28 @@ namespace jaketv::menu
 		}
 	}
 
+	void save_settings( )
+	{
+		c_config config( "settings.json" );
+		config.clear( );
+		config.set_int( "theme", static_cast< int >( settings.m_theme_preference ) );
+		config.set_bool( "always_on_top", settings.m_always_on_top );
+		config.set_bool( "show_details", settings.m_show_details );
+		config.set_bool( "epg_multithreaded", settings.m_epg_multithreaded );
+		config.set_bool( "hardware_decoding", settings.m_hardware_decoding );
+		config.set_int( "volume", static_cast< int >( std::lround( std::clamp( settings.m_volume, 0.0f, 1.0f ) * 100.0f ) ) );
+		config.set_bool( "muted", settings.m_muted );
+		config.set_int( "player_mode", std::clamp( settings.m_player_mode, 0, 2 ) );
+		config.set_string( "accent_color", format_hex_color( settings.m_accent_col ) );
+		config.save( );
+	}
+
 	void init( )
 	{
 		load_settings( );
 		window.set_topmost( settings.m_always_on_top );
+		media_player.set_hardware_decoding( settings.m_hardware_decoding );
+		player::init( );
 	}
 
 	void render( )

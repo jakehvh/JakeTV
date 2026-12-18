@@ -8,7 +8,7 @@ Download the latest Windows setup from the [Releases](https://github.com/jakehvh
 
 - `JakeTV-Setup-<version>.exe`
 
-The installer targets 64-bit Windows 10/11, installs per user under `%LOCALAPPDATA%\Programs\JakeTV`, and does not require administrator rights. It bundles FFmpeg, libcurl, zlib, and the required Visual C++ runtime DLLs. Uninstalling removes the program files while leaving your `%APPDATA%\JakeTV` account profiles and settings in place.
+The installer targets 64-bit Windows 10/11 and installs to `C:\Program Files\JakeTV` (administrator rights required). It bundles FFmpeg, libcurl, zlib, and the required Visual C++ runtime DLLs. Uninstalling removes the program files while leaving your `%APPDATA%\JakeTV` account profiles and settings in place.
 
 ## Using JakeTV
 

@@ -22,9 +22,15 @@ namespace jaketv::menu
 		int m_open_menu = -1;
 		bool m_always_on_top = false;
 		bool m_show_details = true;
+		bool m_epg_multithreaded = true;
+		bool m_hardware_decoding = true;
+		float m_volume = 0.8f;
+		bool m_muted = false;
+		int m_player_mode = 0;
 	};
 
 	inline settings_t settings;
 	void init( );
+	void save_settings( );
 	void render( );
 }

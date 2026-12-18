@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "1.1.0"
 #endif
 #ifndef MyAppSourceDir
   #define MyAppSourceDir "staging"
@@ -17,10 +17,10 @@ AppPublisher=JakeTV
 AppPublisherURL=https://github.com/jakehvh/JakeTV
 AppSupportURL=https://github.com/jakehvh/JakeTV/issues
 AppUpdatesURL=https://github.com/jakehvh/JakeTV/releases
-DefaultDirName={autopf}\JakeTV
+DefaultDirName={commonpf}\JakeTV
 DefaultGroupName=JakeTV
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#MyAppOutputDir}

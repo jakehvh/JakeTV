@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <iterator>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -314,6 +316,239 @@ namespace jaketv::xtream
 		return true;
 	}
 
+	static bool is_json_space( char c )
+	{
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+	}
+
+	static void append_live_stream( const nlohmann::json& item, std::vector< live_stream_t >& out )
+	{
+		if ( !item.is_object( ) )
+			return;
+
+		live_stream_t stream{ };
+		stream.m_num = static_cast< int >( json_int( item, "num", 0 ) );
+		stream.m_stream_id = static_cast< int >( json_int( item, "stream_id", 0 ) );
+		stream.m_name = json_string( item, "name" );
+		stream.m_category_id = json_string( item, "category_id" );
+		stream.m_icon = json_string( item, "stream_icon" );
+		stream.m_epg_channel_id = json_string( item, "epg_channel_id" );
+		stream.m_tv_archive = static_cast< int >( json_int( item, "tv_archive", 0 ) );
+		stream.m_tv_archive_duration = static_cast< int >( json_int( item, "tv_archive_duration", 0 ) );
+		stream.m_direct_source = json_string( item, "direct_source" );
+
+		if ( stream.m_stream_id == 0 )
+			return;
+
+		out.push_back( std::move( stream ) );
+	}
+
+	static bool split_json_array( const std::string& body, std::vector< std::pair< std::size_t, std::size_t > >& ranges )
+	{
+		ranges.clear( );
+		std::size_t pos = 0;
+		while ( pos < body.size( ) && is_json_space( body[ pos ] ) )
+			pos++;
+
+		if ( pos >= body.size( ) || body[ pos ] != '[' )
+			return false;
+
+		pos++;
+		bool closed = false;
+		while ( pos < body.size( ) )
+		{
+			while ( pos < body.size( ) && is_json_space( body[ pos ] ) )
+				pos++;
+
+			if ( pos >= body.size( ) )
+				return false;
+
+			if ( body[ pos ] == ']' )
+			{
+				pos++;
+				closed = true;
+				break;
+			}
+
+			if ( body[ pos ] == ',' )
+			{
+				pos++;
+				continue;
+			}
+
+			const std::size_t start = pos;
+			int depth = 0;
+			bool in_string = false;
+			bool escaped = false;
+			bool done = false;
+			while ( pos < body.size( ) )
+			{
+				const char c = body[ pos ];
+				if ( in_string )
+				{
+					if ( escaped )
+						escaped = false;
+					else if ( c == '\\' )
+						escaped = true;
+					else if ( c == '"' )
+						in_string = false;
+					pos++;
+					continue;
+				}
+
+				if ( c == '"' )
+				{
+					in_string = true;
+					pos++;
+					continue;
+				}
+
+				if ( c == '{' || c == '[' )
+				{
+					depth++;
+					pos++;
+					continue;
+				}
+
+				if ( c == '}' || c == ']' )
+				{
+					if ( depth == 0 )
+						return false;
+					depth--;
+					pos++;
+					if ( depth == 0 )
+					{
+						done = true;
+						break;
+					}
+					continue;
+				}
+
+				if ( c == ',' && depth == 0 )
+				{
+					done = true;
+					break;
+				}
+
+				pos++;
+			}
+
+			if ( !done || pos <= start )
+				return false;
+
+			ranges.emplace_back( start, pos );
+			if ( pos < body.size( ) && body[ pos ] == ',' )
+				pos++;
+		}
+
+		if ( !closed )
+			return false;
+
+		while ( pos < body.size( ) && is_json_space( body[ pos ] ) )
+			pos++;
+
+		return pos == body.size( );
+	}
+
+	static void parse_live_stream_chunk( const std::string& body, std::size_t start, std::size_t end, std::vector< live_stream_t >& out, bool& ok )
+	{
+		ok = false;
+		std::string chunk{ };
+		chunk.reserve( end - start + 2 );
+		chunk.push_back( '[' );
+		chunk.append( body, start, end - start );
+		chunk.push_back( ']' );
+
+		const nlohmann::json root = nlohmann::json::parse( chunk, nullptr, false );
+		if ( root.is_discarded( ) || !root.is_array( ) )
+			return;
+
+		out.reserve( out.size( ) + root.size( ) );
+		for ( const nlohmann::json& item : root )
+			append_live_stream( item, out );
+		ok = true;
+	}
+
+	static bool parse_live_streams_json( const std::string& body, std::vector< live_stream_t >& out, std::string& error )
+	{
+		out.clear( );
+		std::vector< std::pair< std::size_t, std::size_t > > ranges{ };
+		if ( split_json_array( body, ranges ) )
+		{
+			if ( ranges.empty( ) )
+				return true;
+
+			struct chunk_result_t
+			{
+				std::vector< live_stream_t > m_streams{ };
+				bool m_ok = false;
+			};
+
+			const std::size_t thread_count = std::min< std::size_t >( 4, ranges.size( ) );
+			std::vector< chunk_result_t > results( thread_count );
+			std::vector< std::thread > threads{ };
+			threads.reserve( thread_count );
+			for ( std::size_t i = 0; i < thread_count; i++ )
+			{
+				const std::size_t first = ranges.size( ) * i / thread_count;
+				const std::size_t last = ranges.size( ) * ( i + 1 ) / thread_count;
+				if ( first >= last )
+					continue;
+
+				const std::size_t start = ranges[ first ].first;
+				const std::size_t end = ranges[ last - 1 ].second;
+				threads.emplace_back( [ &body, start, end, &results, i ]
+				{
+					parse_live_stream_chunk( body, start, end, results[ i ].m_streams, results[ i ].m_ok );
+				} );
+			}
+
+			for ( std::thread& thread : threads )
+				thread.join( );
+
+			for ( const chunk_result_t& result : results )
+			{
+				if ( !result.m_ok )
+				{
+					error = "Invalid JSON response";
+					return false;
+				}
+			}
+
+			std::size_t total = 0;
+			for ( const chunk_result_t& result : results )
+				total += result.m_streams.size( );
+
+			out.reserve( total );
+			for ( chunk_result_t& result : results )
+				out.insert( out.end( ), std::make_move_iterator( result.m_streams.begin( ) ), std::make_move_iterator( result.m_streams.end( ) ) );
+
+			return true;
+		}
+
+		const nlohmann::json root = nlohmann::json::parse( body, nullptr, false );
+		if ( root.is_discarded( ) )
+		{
+			error = "Invalid JSON response";
+			return false;
+		}
+
+		if ( !root.is_array( ) )
+		{
+			error = json_string( root, "message" );
+			if ( error.empty( ) )
+				error = "Unexpected response from server";
+
+			return false;
+		}
+
+		out.reserve( root.size( ) );
+		for ( const nlohmann::json& item : root )
+			append_live_stream( item, out );
+
+		return true;
+	}
+
 	static bool fetch_categories( const account_t& account, const std::string& action, std::vector< category_t >& out, std::string& error )
 	{
 		nlohmann::json root{ };
@@ -466,34 +701,11 @@ namespace jaketv::xtream
 		if ( !category_id.empty( ) )
 			extra += "&category_id=" + url_encode( category_id );
 
-		nlohmann::json root{ };
-		if ( !request_array( this->m_account, extra, root, error, progress ) )
+		std::string body{ };
+		if ( !fetch_body( api_url( this->m_account, extra ), body, error, progress ) )
 			return false;
 
-		out.clear( );
-		for ( const nlohmann::json& item : root )
-		{
-			if ( !item.is_object( ) )
-				continue;
-
-			live_stream_t stream{ };
-			stream.m_num = static_cast< int >( json_int( item, "num", 0 ) );
-			stream.m_stream_id = static_cast< int >( json_int( item, "stream_id", 0 ) );
-			stream.m_name = json_string( item, "name" );
-			stream.m_category_id = json_string( item, "category_id" );
-			stream.m_icon = json_string( item, "stream_icon" );
-			stream.m_epg_channel_id = json_string( item, "epg_channel_id" );
-			stream.m_tv_archive = static_cast< int >( json_int( item, "tv_archive", 0 ) );
-			stream.m_tv_archive_duration = static_cast< int >( json_int( item, "tv_archive_duration", 0 ) );
-			stream.m_direct_source = json_string( item, "direct_source" );
-
-			if ( stream.m_stream_id == 0 )
-				continue;
-
-			out.push_back( stream );
-		}
-
-		return true;
+		return parse_live_streams_json( body, out, error );
 	}
 
 	bool c_client::get_vod_streams( std::vector< vod_stream_t >& out, std::string& error, const std::string& category_id ) const

@@ -4,7 +4,7 @@
 
 #include "media_player.hpp"
 
-#include "../utils/dependencies/d3d11-window/d3d11-window.hpp"
+#include "../../utils/dependencies/d3d11-window/d3d11-window.hpp"
 
 #include <windows.h>
 #include <mmdeviceapi.h>
@@ -18,6 +18,7 @@ extern "C"
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
@@ -28,6 +29,7 @@ extern "C"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -52,6 +54,9 @@ namespace jaketv
 	static const int video_prefill_timeout_ms = 5000;
 	static const long long video_starve_reset_ms = 120;
 	static const long long max_video_late_ms = 250;
+	static const int stall_timeout_ms = 4000;
+	static const int reconnect_base_delay_ms = 500;
+	static const int reconnect_max_delay_ms = 3000;
 
 	struct audio_output_t
 	{
@@ -75,10 +80,135 @@ namespace jaketv
 		return std::chrono::duration_cast< std::chrono::nanoseconds >( std::chrono::steady_clock::now( ).time_since_epoch( ) ).count( );
 	}
 
-	static int interrupt_callback( void* opaque )
+	int c_player::interrupt_callback( void* opaque )
 	{
-		const std::atomic< bool >* stop = static_cast< std::atomic< bool >* >( opaque );
-		return stop != nullptr && stop->load( ) ? 1 : 0;
+		const c_player* player = static_cast< const c_player* >( opaque );
+		if ( player == nullptr )
+			return 0;
+		if ( player->m_stop_requested.load( ) )
+			return 1;
+
+		const std::int64_t deadline = player->m_io_deadline_ns.load( );
+		return deadline > 0 && steady_now_ns( ) > deadline ? 1 : 0;
+	}
+
+	static int reconnect_delay_ms( int attempt )
+	{
+		const int shift = std::clamp( attempt, 0, 3 );
+		return std::min( reconnect_base_delay_ms << shift, reconnect_max_delay_ms );
+	}
+
+	static AVPixelFormat select_hw_pixel_format( AVCodecContext*, const AVPixelFormat* formats )
+	{
+		if ( formats != nullptr )
+		{
+			for ( const AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE; ++format )
+			{
+				if ( *format == AV_PIX_FMT_D3D11 )
+					return *format;
+			}
+		}
+
+		return formats != nullptr ? formats[ 0 ] : AV_PIX_FMT_NONE;
+	}
+
+	static std::string clean_ass_text( const std::string& input )
+	{
+		std::string output{ };
+		output.reserve( input.size( ) );
+		for ( std::size_t i = 0; i < input.size( ); i++ )
+		{
+			const char c = input[ i ];
+			if ( c == '{' )
+			{
+				while ( i < input.size( ) && input[ i ] != '}' )
+					i++;
+				continue;
+			}
+
+			if ( c == '\\' && i + 1 < input.size( ) )
+			{
+				const char next = input[ ++i ];
+				if ( next == 'N' || next == 'n' )
+					output.push_back( '\n' );
+				else if ( next == 'h' )
+					output.push_back( ' ' );
+				else
+					output.push_back( next );
+				continue;
+			}
+
+			output.push_back( c );
+		}
+
+		return output;
+	}
+
+	static std::string subtitle_rect_text( const AVSubtitleRect* rect )
+	{
+		if ( rect == nullptr )
+			return std::string( );
+		if ( rect->type == SUBTITLE_TEXT && rect->text != nullptr )
+			return std::string( rect->text );
+		if ( rect->type == SUBTITLE_ASS && rect->ass != nullptr )
+		{
+			const char* text = rect->ass;
+			for ( int i = 0; i < 8 && text != nullptr; i++ )
+			{
+				text = std::strchr( text, ',' );
+				if ( text != nullptr )
+					text++;
+			}
+			return text != nullptr ? clean_ass_text( text ) : std::string( );
+		}
+
+		return std::string( );
+	}
+
+	static std::string track_label( const AVStream* stream, int ordinal, bool subtitle )
+	{
+		const AVCodecParameters* parameters = stream->codecpar;
+		const char* codec_name = avcodec_get_name( parameters->codec_id );
+		const char* language = nullptr;
+		const char* title = nullptr;
+		if ( stream->metadata != nullptr )
+		{
+			const AVDictionaryEntry* language_entry = av_dict_get( stream->metadata, "language", nullptr, 0 );
+			if ( language_entry != nullptr )
+				language = language_entry->value;
+			const AVDictionaryEntry* title_entry = av_dict_get( stream->metadata, "title", nullptr, 0 );
+			if ( title_entry != nullptr )
+				title = title_entry->value;
+		}
+
+		char buffer[ 256 ]{ };
+		const bool has_language = language != nullptr && language[ 0 ] != '\0';
+		const bool has_title = title != nullptr && title[ 0 ] != '\0';
+		if ( !subtitle && parameters->codec_type == AVMEDIA_TYPE_AUDIO )
+		{
+			const int channels = parameters->ch_layout.nb_channels;
+			if ( has_language && has_title )
+				std::snprintf( buffer, sizeof( buffer ), "Track %d: %s - %s (%s, %dch)", ordinal, language, title, codec_name, channels );
+			else if ( has_language )
+				std::snprintf( buffer, sizeof( buffer ), "Track %d: %s (%s, %dch)", ordinal, language, codec_name, channels );
+			else if ( has_title )
+				std::snprintf( buffer, sizeof( buffer ), "Track %d: %s (%s, %dch)", ordinal, title, codec_name, channels );
+			else
+				std::snprintf( buffer, sizeof( buffer ), "Track %d (%s, %dch)", ordinal, codec_name, channels );
+		}
+		else
+		{
+			if ( has_language && has_title )
+				std::snprintf( buffer, sizeof( buffer ), "Track %d: %s - %s (%s)", ordinal, language, title, codec_name );
+			else if ( has_language )
+				std::snprintf( buffer, sizeof( buffer ), "Track %d: %s (%s)", ordinal, language, codec_name );
+			else if ( has_title )
+				std::snprintf( buffer, sizeof( buffer ), "Track %d: %s (%s)", ordinal, title, codec_name );
+			else
+				std::snprintf( buffer, sizeof( buffer ), "Track %d (%s)", ordinal, codec_name );
+		}
+
+		return std::string( buffer );
 	}
 
 	static std::string format_av_error( int code )
@@ -190,15 +320,25 @@ namespace jaketv
 		}
 	}
 
+	struct subtitle_event_t
+	{
+		double m_start = 0.0;
+		double m_end = 0.0;
+		std::string m_text{ };
+	};
+
 	struct playback_session_t
 	{
 		AVFormatContext* m_format = nullptr;
 		AVCodecContext* m_video = nullptr;
 		AVCodecContext* m_audio = nullptr;
+		AVCodecContext* m_subtitle = nullptr;
+		AVBufferRef* m_hw_device = nullptr;
 		SwsContext* m_sws = nullptr;
 		SwrContext* m_swr = nullptr;
 		int m_video_index = -1;
 		int m_audio_index = -1;
+		int m_subtitle_index = -1;
 		int m_sws_source_width = 0;
 		int m_sws_source_height = 0;
 		int m_sws_source_format = -1;
@@ -207,11 +347,15 @@ namespace jaketv
 		int m_swr_sample_rate = 0;
 		int m_swr_channels = 0;
 		int m_swr_format = -1;
+		bool m_prefer_hardware = false;
+		std::string m_open_error{ };
 		std::vector< std::uint8_t > m_convert_buffer{ };
 		std::vector< float > m_resample_buffer{ };
 		std::mutex m_video_mutex{ };
 		std::condition_variable m_video_condition{ };
 		std::deque< video_frame_item_t > m_video_frames{ };
+		std::mutex m_subtitle_mutex{ };
+		std::deque< subtitle_event_t > m_subtitles{ };
 		double m_last_pts = 0.0;
 		double m_frame_step = 0.04;
 		bool m_has_pts = false;
@@ -233,6 +377,8 @@ namespace jaketv
 		bool process_audio( c_player& player, AVFrame* frame );
 		bool decode_video( c_player& player, AVPacket* packet, AVFrame* frame );
 		bool decode_audio( c_player& player, AVPacket* packet, AVFrame* frame );
+		void decode_subtitle( c_player& player, AVPacket* packet );
+		void update_subtitle( c_player& player, double pts );
 		void push_audio( c_player& player, const float* samples, std::size_t count, double batch_pts );
 	};
 
@@ -249,17 +395,24 @@ namespace jaketv
 		if ( this->m_swr != nullptr )
 			swr_free( &this->m_swr );
 
+		if ( this->m_subtitle != nullptr )
+			avcodec_free_context( &this->m_subtitle );
+
 		if ( this->m_video != nullptr )
 			avcodec_free_context( &this->m_video );
 
 		if ( this->m_audio != nullptr )
 			avcodec_free_context( &this->m_audio );
 
+		if ( this->m_hw_device != nullptr )
+			av_buffer_unref( &this->m_hw_device );
+
 		if ( this->m_format != nullptr )
 			avformat_close_input( &this->m_format );
 
 		this->m_video_index = -1;
 		this->m_audio_index = -1;
+		this->m_subtitle_index = -1;
 		this->m_sws_source_width = 0;
 		this->m_sws_source_height = 0;
 		this->m_sws_source_format = -1;
@@ -268,6 +421,18 @@ namespace jaketv
 		this->m_swr_sample_rate = 0;
 		this->m_swr_channels = 0;
 		this->m_swr_format = -1;
+		this->m_prefer_hardware = false;
+		this->m_open_error.clear( );
+		this->m_last_pts = 0.0;
+		this->m_frame_step = 0.04;
+		this->m_has_pts = false;
+		this->m_audio_next_pts = 0.0;
+		this->m_audio_pts_valid = false;
+
+		{
+			std::lock_guard< std::mutex > lock( this->m_subtitle_mutex );
+			this->m_subtitles.clear( );
+		}
 	}
 
 	void playback_session_t::wake( )
@@ -298,28 +463,63 @@ namespace jaketv
 			return false;
 		}
 
-		context = avcodec_alloc_context3( codec );
-		if ( context == nullptr )
+		const auto allocate_context = [ & ]( AVCodecContext*& ctx ) -> bool
 		{
-			error = "Decoder allocation failed";
-			return false;
+			ctx = avcodec_alloc_context3( codec );
+			if ( ctx == nullptr )
+			{
+				error = "Decoder allocation failed";
+				return false;
+			}
+
+			const int parameters_result = avcodec_parameters_to_context( ctx, stream->codecpar );
+			if ( parameters_result < 0 )
+			{
+				error = format_av_error( parameters_result );
+				avcodec_free_context( &ctx );
+				return false;
+			}
+
+			ctx->pkt_timebase = stream->time_base;
+			if ( index == this->m_video_index )
+				ctx->thread_count = 0;
+			return true;
+		};
+
+		if ( index == this->m_video_index && this->m_prefer_hardware )
+		{
+			AVBufferRef* device = nullptr;
+			const int device_result = av_hwdevice_ctx_create( &device, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0 );
+			if ( device_result >= 0 && device != nullptr )
+			{
+				AVCodecContext* hw_context = nullptr;
+				if ( allocate_context( hw_context ) )
+				{
+					hw_context->hw_device_ctx = av_buffer_ref( device );
+					hw_context->get_format = select_hw_pixel_format;
+					const int hw_result = avcodec_open2( hw_context, codec, nullptr );
+					if ( hw_result >= 0 )
+					{
+						if ( this->m_hw_device != nullptr )
+							av_buffer_unref( &this->m_hw_device );
+						this->m_hw_device = device;
+						context = hw_context;
+						return true;
+					}
+					avcodec_free_context( &hw_context );
+				}
+				av_buffer_unref( &device );
+			}
 		}
 
-		const int parameters_result = avcodec_parameters_to_context( context, stream->codecpar );
-		if ( parameters_result < 0 )
-		{
-			error = format_av_error( parameters_result );
+		if ( !allocate_context( context ) )
 			return false;
-		}
-
-		context->pkt_timebase = stream->time_base;
-		if ( index == this->m_video_index )
-			context->thread_count = 0;
 
 		const int open_result = avcodec_open2( context, codec, nullptr );
 		if ( open_result < 0 )
 		{
 			error = format_av_error( open_result );
+			avcodec_free_context( &context );
 			return false;
 		}
 
@@ -328,15 +528,17 @@ namespace jaketv
 
 	bool playback_session_t::open( c_player& player, const std::string& url )
 	{
+		this->m_open_error.clear( );
+		this->m_prefer_hardware = player.m_hardware_decoding.load( );
 		this->m_format = avformat_alloc_context( );
 		if ( this->m_format == nullptr )
 		{
-			player.set_error( "Out of memory" );
+			this->m_open_error = "Out of memory";
 			return false;
 		}
 
-		this->m_format->interrupt_callback.callback = interrupt_callback;
-		this->m_format->interrupt_callback.opaque = &player.m_stop_requested;
+		this->m_format->interrupt_callback.callback = &c_player::interrupt_callback;
+		this->m_format->interrupt_callback.opaque = &player;
 		this->m_format->probesize = 1500000;
 		this->m_format->max_analyze_duration = 2000000;
 
@@ -350,7 +552,7 @@ namespace jaketv
 		if ( open_result < 0 )
 		{
 			if ( !player.m_stop_requested.load( ) )
-				player.set_error( format_av_error( open_result ) );
+				this->m_open_error = format_av_error( open_result );
 			return false;
 		}
 
@@ -358,25 +560,67 @@ namespace jaketv
 		if ( info_result < 0 )
 		{
 			if ( !player.m_stop_requested.load( ) )
-				player.set_error( format_av_error( info_result ) );
+				this->m_open_error = format_av_error( info_result );
 			return false;
 		}
 
 		if ( player.m_stop_requested.load( ) )
 			return false;
 
+		std::vector< media_track_t > audio_tracks{ };
+		std::vector< media_track_t > subtitle_tracks{ };
+		int audio_ordinal = 0;
+		int subtitle_ordinal = 0;
+		for ( unsigned i = 0; i < this->m_format->nb_streams; i++ )
+		{
+			const AVStream* stream = this->m_format->streams[ i ];
+			if ( stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO )
+			{
+				audio_ordinal++;
+				media_track_t track{ };
+				track.m_stream_index = static_cast< int >( i );
+				track.m_label = track_label( stream, audio_ordinal, false );
+				audio_tracks.push_back( std::move( track ) );
+			}
+			else if ( stream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE )
+			{
+				subtitle_ordinal++;
+				media_track_t track{ };
+				track.m_stream_index = static_cast< int >( i );
+				track.m_label = track_label( stream, subtitle_ordinal, true );
+				subtitle_tracks.push_back( std::move( track ) );
+			}
+		}
+
+		{
+			std::lock_guard< std::mutex > lock( player.m_tracks_mutex );
+			player.m_audio_tracks = std::move( audio_tracks );
+			player.m_subtitle_tracks = std::move( subtitle_tracks );
+		}
+
 		this->m_video_index = av_find_best_stream( this->m_format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0 );
-		this->m_audio_index = av_find_best_stream( this->m_format, AVMEDIA_TYPE_AUDIO, -1, this->m_video_index, nullptr, 0 );
+		this->m_audio_index = -1;
+		const int preferred_audio = player.m_preferred_audio_index.load( );
+		if ( preferred_audio >= 0 && preferred_audio < static_cast< int >( this->m_format->nb_streams ) && this->m_format->streams[ preferred_audio ]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO )
+			this->m_audio_index = preferred_audio;
+		else
+			this->m_audio_index = av_find_best_stream( this->m_format, AVMEDIA_TYPE_AUDIO, -1, this->m_video_index, nullptr, 0 );
+
+		this->m_subtitle_index = -1;
+		const int preferred_subtitle = player.m_preferred_subtitle_index.load( );
+		if ( preferred_subtitle >= 0 && preferred_subtitle < static_cast< int >( this->m_format->nb_streams ) && this->m_format->streams[ preferred_subtitle ]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE )
+			this->m_subtitle_index = preferred_subtitle;
+
 		if ( this->m_video_index < 0 && this->m_audio_index < 0 )
 		{
-			player.set_error( "No playable streams" );
+			this->m_open_error = "No playable streams";
 			return false;
 		}
 
 		std::string codec_error{ };
 		if ( this->m_video_index >= 0 && !this->open_codec( this->m_video_index, this->m_video, codec_error ) )
 		{
-			player.set_error( "Video: " + codec_error );
+			this->m_open_error = "Video: " + codec_error;
 			return false;
 		}
 
@@ -387,6 +631,17 @@ namespace jaketv
 			this->m_audio_index = -1;
 		}
 
+		if ( this->m_subtitle_index >= 0 && !this->open_codec( this->m_subtitle_index, this->m_subtitle, codec_error ) )
+		{
+			if ( this->m_subtitle != nullptr )
+				avcodec_free_context( &this->m_subtitle );
+			this->m_subtitle_index = -1;
+		}
+
+		player.m_active_audio_index.store( this->m_audio_index );
+		player.m_active_subtitle_index.store( this->m_subtitle_index );
+		player.m_hardware_active.store( false );
+
 		if ( this->m_video_index >= 0 )
 		{
 			AVStream* video_stream = this->m_format->streams[ this->m_video_index ];
@@ -396,6 +651,24 @@ namespace jaketv
 
 			if ( this->m_frame_step < 0.001 || this->m_frame_step > 1.0 )
 				this->m_frame_step = 0.04;
+
+			player.m_stat_fps_x100.store( static_cast< std::uint32_t >( std::lround( 100.0 / this->m_frame_step ) ) );
+			if ( video_stream->codecpar->width > 0 && video_stream->codecpar->height > 0 )
+			{
+				player.m_stat_width.store( video_stream->codecpar->width );
+				player.m_stat_height.store( video_stream->codecpar->height );
+			}
+		}
+		else
+		{
+			player.m_stat_fps_x100.store( 0 );
+			player.m_stat_width.store( 0 );
+			player.m_stat_height.store( 0 );
+		}
+
+		{
+			std::lock_guard< std::mutex > lock( this->m_subtitle_mutex );
+			this->m_subtitles.clear( );
 		}
 
 		return true;
@@ -473,7 +746,28 @@ namespace jaketv
 		this->m_last_pts = pts;
 		this->m_has_pts = true;
 
-		AVFrame* queued = av_frame_clone( frame );
+		AVFrame* queued = nullptr;
+		if ( frame->format == AV_PIX_FMT_D3D11 )
+		{
+			queued = av_frame_alloc( );
+			if ( queued == nullptr )
+				return true;
+
+			if ( av_hwframe_transfer_data( queued, frame, 0 ) < 0 )
+			{
+				av_frame_free( &queued );
+				return true;
+			}
+
+			queued->best_effort_timestamp = frame->best_effort_timestamp;
+			queued->pts = frame->pts;
+			player.m_hardware_active.store( true );
+		}
+		else
+		{
+			queued = av_frame_clone( frame );
+		}
+
 		if ( queued == nullptr )
 			return true;
 
@@ -502,6 +796,10 @@ namespace jaketv
 			this->m_video_frames.push_back( item );
 		}
 
+		player.m_stat_width.store( frame->width );
+		player.m_stat_height.store( frame->height );
+		player.m_attempt_has_frame.store( true );
+		player.m_last_video_ns.store( steady_now_ns( ) );
 		this->m_video_condition.notify_all( );
 		return true;
 	}
@@ -639,6 +937,7 @@ namespace jaketv
 		const double batch_pts = this->m_audio_next_pts;
 		this->m_audio_next_pts += static_cast< double >( converted ) / static_cast< double >( audio_sample_rate );
 		this->push_audio( player, this->m_resample_buffer.data( ), static_cast< std::size_t >( converted ) * audio_channels, batch_pts );
+		player.m_attempt_has_frame.store( true );
 
 		return true;
 	}
@@ -654,6 +953,7 @@ namespace jaketv
 			if ( result < 0 )
 				break;
 
+			player.m_stat_frames_decoded.fetch_add( 1 );
 			const bool keep_going = this->queue_video( player, frame );
 			av_frame_unref( frame );
 			if ( !keep_going )
@@ -681,6 +981,78 @@ namespace jaketv
 		return !player.m_stop_requested.load( );
 	}
 
+	void playback_session_t::decode_subtitle( c_player& player, AVPacket* packet )
+	{
+		if ( this->m_subtitle == nullptr || packet == nullptr )
+			return;
+
+		AVSubtitle subtitle{ };
+		int got_subtitle = 0;
+		const int decode_result = avcodec_decode_subtitle2( this->m_subtitle, &subtitle, &got_subtitle, packet );
+		if ( decode_result < 0 || got_subtitle == 0 )
+		{
+			if ( got_subtitle != 0 )
+				avsubtitle_free( &subtitle );
+			return;
+		}
+
+		std::string text{ };
+		for ( unsigned i = 0; i < subtitle.num_rects; i++ )
+		{
+			const std::string part = subtitle_rect_text( subtitle.rects[ i ] );
+			if ( part.empty( ) )
+				continue;
+			if ( !text.empty( ) )
+				text += "\n";
+			text += part;
+		}
+
+		if ( !text.empty( ) )
+		{
+			double base = this->m_last_pts;
+			if ( subtitle.pts != AV_NOPTS_VALUE )
+				base = static_cast< double >( subtitle.pts ) / static_cast< double >( AV_TIME_BASE );
+			else if ( packet->pts != AV_NOPTS_VALUE && this->m_subtitle_index >= 0 )
+				base = static_cast< double >( packet->pts ) * av_q2d( this->m_format->streams[ this->m_subtitle_index ]->time_base );
+
+			double start = base + static_cast< double >( subtitle.start_display_time ) / 1000.0;
+			double end = base + static_cast< double >( subtitle.end_display_time ) / 1000.0;
+			if ( end <= start )
+				end = start + 5.0;
+
+			std::lock_guard< std::mutex > lock( this->m_subtitle_mutex );
+			subtitle_event_t event{ };
+			event.m_start = start;
+			event.m_end = end;
+			event.m_text = std::move( text );
+			this->m_subtitles.push_back( std::move( event ) );
+			while ( this->m_subtitles.size( ) > 64 )
+				this->m_subtitles.pop_front( );
+		}
+
+		avsubtitle_free( &subtitle );
+	}
+
+	void playback_session_t::update_subtitle( c_player& player, double pts )
+	{
+		std::string active{ };
+		{
+			std::lock_guard< std::mutex > lock( this->m_subtitle_mutex );
+			while ( !this->m_subtitles.empty( ) && this->m_subtitles.front( ).m_end <= pts )
+				this->m_subtitles.pop_front( );
+
+			for ( const subtitle_event_t& event : this->m_subtitles )
+			{
+				if ( event.m_start > pts )
+					break;
+				if ( event.m_start <= pts && pts < event.m_end )
+					active = event.m_text;
+			}
+		}
+
+		player.set_subtitle_text( active );
+	}
+
 	c_player::c_player( )
 	{
 		timeBeginPeriod( 1 );
@@ -698,23 +1070,51 @@ namespace jaketv
 		if ( url.empty( ) )
 			return;
 
+		{
+			std::lock_guard< std::mutex > lock( this->m_tracks_mutex );
+			this->m_url = url;
+			this->m_audio_tracks.clear( );
+			this->m_subtitle_tracks.clear( );
+		}
+		this->m_preferred_audio_index.store( -1 );
+		this->m_preferred_subtitle_index.store( -1 );
+		this->m_active_audio_index.store( -1 );
+		this->m_active_subtitle_index.store( -1 );
+		this->m_stat_bitrate_bps.store( 0 );
+		this->m_stat_frames_decoded.store( 0 );
+		this->m_stat_frames_dropped.store( 0 );
+		this->m_stat_audio_underruns.store( 0 );
+		this->m_stat_reconnects.store( 0 );
+		this->m_stat_width.store( 0 );
+		this->m_stat_height.store( 0 );
+		this->m_stat_fps_x100.store( 0 );
+		this->start( url );
+	}
+
+	void c_player::start( const std::string& url )
+	{
 		this->m_stop_requested.store( false );
 		this->m_paused.store( false );
 		this->m_started.store( false );
 		this->m_playback_done.store( false );
 		this->m_audio_ready.store( false );
 		this->m_audio_initialized.store( false );
+		this->m_hardware_active.store( false );
+		this->m_io_deadline_ns.store( 0 );
+		this->m_last_video_ns.store( 0 );
+		this->m_attempt_has_frame.store( false );
+		this->m_stat_bitrate_bps.store( 0 );
 		this->reset_audio_timeline( );
+		this->set_subtitle_text( std::string( ) );
 		this->m_state.store( e_playback_state::playback_state_connecting );
 		this->m_session = std::make_unique< playback_session_t >( );
-
-		this->m_audio_thread = std::thread( &c_player::audio_thread, this );
 		this->m_playback_thread = std::thread( &c_player::playback_thread, this, url );
 	}
 
 	void c_player::stop( )
 	{
 		this->m_stop_requested.store( true );
+		this->m_io_deadline_ns.store( 0 );
 
 		{
 			std::lock_guard< std::mutex > lock( this->m_control_mutex );
@@ -751,6 +1151,15 @@ namespace jaketv
 		}
 
 		this->reset_audio_timeline( );
+		this->set_subtitle_text( std::string( ) );
+
+		{
+			std::lock_guard< std::mutex > lock( this->m_tracks_mutex );
+			this->m_audio_tracks.clear( );
+			this->m_subtitle_tracks.clear( );
+		}
+		this->m_active_audio_index.store( -1 );
+		this->m_active_subtitle_index.store( -1 );
 
 		{
 			std::lock_guard< std::mutex > lock( this->m_error_mutex );
@@ -761,6 +1170,13 @@ namespace jaketv
 		this->m_playback_done.store( false );
 		this->m_audio_ready.store( false );
 		this->m_audio_initialized.store( false );
+		this->m_hardware_active.store( false );
+		this->m_attempt_has_frame.store( false );
+		this->m_last_video_ns.store( 0 );
+		this->m_stat_bitrate_bps.store( 0 );
+		this->m_stat_width.store( 0 );
+		this->m_stat_height.store( 0 );
+		this->m_stat_fps_x100.store( 0 );
 		this->m_state.store( e_playback_state::playback_state_idle );
 	}
 
@@ -785,7 +1201,7 @@ namespace jaketv
 	void c_player::pause( )
 	{
 		const e_playback_state current = this->m_state.load( );
-		if ( current != e_playback_state::playback_state_playing && current != e_playback_state::playback_state_connecting && current != e_playback_state::playback_state_paused )
+		if ( current != e_playback_state::playback_state_playing && current != e_playback_state::playback_state_connecting && current != e_playback_state::playback_state_paused && current != e_playback_state::playback_state_reconnecting )
 			return;
 
 		{
@@ -828,6 +1244,11 @@ namespace jaketv
 	void c_player::set_muted( bool muted )
 	{
 		this->m_muted.store( muted );
+	}
+
+	void c_player::set_hardware_decoding( bool enabled )
+	{
+		this->m_hardware_decoding.store( enabled );
 	}
 
 	void c_player::update( )
@@ -952,82 +1373,300 @@ namespace jaketv
 		return this->m_muted.load( );
 	}
 
+	bool c_player::hardware_decoding( ) const
+	{
+		return this->m_hardware_decoding.load( );
+	}
+
+	player_stats_t c_player::stats( ) const
+	{
+		player_stats_t result{ };
+		result.m_hardware_active = this->m_hardware_active.load( );
+		result.m_width = this->m_stat_width.load( );
+		result.m_height = this->m_stat_height.load( );
+		result.m_fps = static_cast< double >( this->m_stat_fps_x100.load( ) ) / 100.0;
+		result.m_bitrate_bps = this->m_stat_bitrate_bps.load( );
+		result.m_frames_decoded = this->m_stat_frames_decoded.load( );
+		result.m_frames_dropped = this->m_stat_frames_dropped.load( );
+		result.m_audio_underruns = this->m_stat_audio_underruns.load( );
+		result.m_reconnects = this->m_stat_reconnects.load( );
+
+		if ( this->m_session != nullptr )
+		{
+			std::lock_guard< std::mutex > lock( this->m_session->m_video_mutex );
+			result.m_queue_frames = this->m_session->m_video_frames.size( );
+			if ( this->m_session->m_video_frames.size( ) >= 2 )
+				result.m_queue_seconds = this->m_session->m_video_frames.back( ).m_pts - this->m_session->m_video_frames.front( ).m_pts;
+		}
+
+		return result;
+	}
+
+	std::vector< media_track_t > c_player::audio_tracks( ) const
+	{
+		std::lock_guard< std::mutex > lock( this->m_tracks_mutex );
+		return this->m_audio_tracks;
+	}
+
+	std::vector< media_track_t > c_player::subtitle_tracks( ) const
+	{
+		std::lock_guard< std::mutex > lock( this->m_tracks_mutex );
+		return this->m_subtitle_tracks;
+	}
+
+	int c_player::current_audio_track( ) const
+	{
+		return this->m_active_audio_index.load( );
+	}
+
+	int c_player::current_subtitle_track( ) const
+	{
+		return this->m_active_subtitle_index.load( );
+	}
+
+	std::string c_player::subtitle_text( ) const
+	{
+		std::lock_guard< std::mutex > lock( this->m_subtitle_text_mutex );
+		return this->m_subtitle_text;
+	}
+
+	void c_player::select_audio_track( int stream_index )
+	{
+		if ( stream_index < 0 || this->m_active_audio_index.load( ) == stream_index )
+			return;
+
+		this->m_preferred_audio_index.store( stream_index );
+		std::string url{ };
+		{
+			std::lock_guard< std::mutex > lock( this->m_tracks_mutex );
+			url = this->m_url;
+		}
+		if ( url.empty( ) )
+			return;
+
+		const e_playback_state current = this->m_state.load( );
+		if ( current == e_playback_state::playback_state_idle || current == e_playback_state::playback_state_error )
+			return;
+
+		const bool was_paused = this->m_paused.load( ) || current == e_playback_state::playback_state_paused;
+		this->stop( );
+		this->start( url );
+		if ( was_paused )
+			this->pause( );
+	}
+
+	void c_player::select_subtitle_track( int stream_index )
+	{
+		if ( this->m_preferred_subtitle_index.load( ) == stream_index )
+			return;
+
+		this->m_preferred_subtitle_index.store( stream_index );
+		std::string url{ };
+		{
+			std::lock_guard< std::mutex > lock( this->m_tracks_mutex );
+			url = this->m_url;
+		}
+		if ( url.empty( ) )
+			return;
+
+		const e_playback_state current = this->m_state.load( );
+		if ( current == e_playback_state::playback_state_idle || current == e_playback_state::playback_state_error )
+			return;
+
+		const bool was_paused = this->m_paused.load( ) || current == e_playback_state::playback_state_paused;
+		this->stop( );
+		this->start( url );
+		if ( was_paused )
+			this->pause( );
+	}
+
 	void c_player::playback_thread( const std::string& url )
 	{
 		if ( this->m_session == nullptr )
 			return;
 
 		playback_session_t& session = *this->m_session;
-		if ( !session.open( *this, url ) )
-		{
-			this->m_playback_done.store( true );
-			this->m_control_condition.notify_all( );
-			session.wake( );
-			return;
-		}
+		int retry_attempt = 0;
+		bool reconnecting = false;
 
-		if ( this->m_stop_requested.load( ) )
+		while ( !this->m_stop_requested.load( ) )
 		{
-			this->m_playback_done.store( true );
-			this->m_control_condition.notify_all( );
-			session.wake( );
-			return;
-		}
+			this->m_playback_done.store( false );
+			this->m_started.store( false );
+			this->m_audio_ready.store( false );
+			this->m_audio_initialized.store( false );
+			this->m_attempt_has_frame.store( false );
+			this->m_io_deadline_ns.store( 0 );
+			this->m_last_video_ns.store( 0 );
+			this->m_stat_bitrate_bps.store( 0 );
+			this->reset_audio_timeline( );
+			this->set_subtitle_text( std::string( ) );
 
-		{
-			std::lock_guard< std::mutex > lock( this->m_control_mutex );
-			this->m_state.store( this->m_paused.load( ) ? e_playback_state::playback_state_paused : e_playback_state::playback_state_playing );
-		}
-
-		this->m_control_condition.notify_all( );
-		this->m_presentation_thread = std::thread( &c_player::presentation_thread, this );
-
-		AVPacket* packet = av_packet_alloc( );
-		AVFrame* frame = av_frame_alloc( );
-		if ( packet == nullptr || frame == nullptr )
-			this->set_error( "Out of memory" );
-		else
-		{
-			while ( !this->m_stop_requested.load( ) )
+			if ( !session.open( *this, url ) )
 			{
-				const int read_result = av_read_frame( session.m_format, packet );
-				if ( read_result < 0 )
-				{
-					if ( !this->m_stop_requested.load( ) )
-					{
-						if ( read_result == AVERROR_EOF )
-							this->set_error( "Stream ended" );
-						else
-							this->set_error( format_av_error( read_result ) );
-					}
-
+				const std::string open_error = session.m_open_error.empty( ) ? std::string( "Playback failed" ) : session.m_open_error;
+				session.close( );
+				if ( this->m_stop_requested.load( ) )
 					break;
+
+				if ( !reconnecting )
+				{
+					this->set_error( open_error );
+					this->m_playback_done.store( true );
+					this->m_control_condition.notify_all( );
+					session.wake( );
+					return;
 				}
 
-				bool keep_going = true;
-				if ( packet->stream_index == session.m_video_index )
-					keep_going = session.decode_video( *this, packet, frame );
-				else if ( packet->stream_index == session.m_audio_index )
-					keep_going = session.decode_audio( *this, packet, frame );
-
-				av_packet_unref( packet );
-
-				if ( !keep_going )
-					break;
-
-				if ( session.m_video_index < 0 && !this->wait_audio_space( ) )
-					break;
+				this->set_reconnecting( open_error );
+				{
+					std::unique_lock< std::mutex > lock( this->m_control_mutex );
+					this->m_control_condition.wait_for( lock, std::chrono::milliseconds( reconnect_delay_ms( retry_attempt ) ), [ this ]
+					{
+						return this->m_stop_requested.load( );
+					} );
+				}
+				retry_attempt = std::min( retry_attempt + 1, 3 );
+				continue;
 			}
+
+			if ( this->m_stop_requested.load( ) )
+			{
+				session.close( );
+				break;
+			}
+
+			reconnecting = true;
+			{
+				std::lock_guard< std::mutex > lock( this->m_control_mutex );
+				this->m_state.store( this->m_paused.load( ) ? e_playback_state::playback_state_paused : e_playback_state::playback_state_playing );
+			}
+			{
+				std::lock_guard< std::mutex > lock( this->m_error_mutex );
+				this->m_error.clear( );
+			}
+			this->m_control_condition.notify_all( );
+
+			this->m_audio_thread = std::thread( &c_player::audio_thread, this );
+			this->m_presentation_thread = std::thread( &c_player::presentation_thread, this );
+
+			AVPacket* packet = av_packet_alloc( );
+			AVFrame* frame = av_frame_alloc( );
+			std::string read_error{ };
+			if ( packet == nullptr || frame == nullptr )
+			{
+				read_error = "Out of memory";
+			}
+			else
+			{
+				uint64_t bitrate_bytes = 0;
+				std::chrono::steady_clock::time_point bitrate_start = std::chrono::steady_clock::now( );
+				this->m_last_video_ns.store( steady_now_ns( ) );
+				while ( !this->m_stop_requested.load( ) )
+				{
+					this->m_io_deadline_ns.store( steady_now_ns( ) + static_cast< std::int64_t >( stall_timeout_ms ) * 1000000 );
+					const int read_result = av_read_frame( session.m_format, packet );
+					if ( read_result < 0 )
+					{
+						if ( !this->m_stop_requested.load( ) )
+						{
+							if ( read_result == AVERROR_EOF )
+								read_error = "Stream ended";
+							else if ( read_result == AVERROR_EXIT )
+								read_error = "Stream stalled";
+							else
+								read_error = format_av_error( read_result );
+						}
+						break;
+					}
+
+					const std::int64_t now_ns = steady_now_ns( );
+					const uint64_t packet_bytes = packet->size > 0 ? static_cast< uint64_t >( packet->size ) : 0;
+					bitrate_bytes += packet_bytes;
+					const auto bitrate_elapsed = std::chrono::duration_cast< std::chrono::milliseconds >( std::chrono::steady_clock::now( ) - bitrate_start ).count( );
+					if ( bitrate_elapsed >= 500 && bitrate_elapsed > 0 )
+					{
+						this->m_stat_bitrate_bps.store( bitrate_bytes * 8000 / static_cast< uint64_t >( bitrate_elapsed ) );
+						bitrate_bytes = 0;
+						bitrate_start = std::chrono::steady_clock::now( );
+					}
+
+					if ( session.m_video_index >= 0 )
+					{
+						const std::int64_t last_video = this->m_last_video_ns.load( );
+						if ( last_video > 0 && now_ns - last_video > static_cast< std::int64_t >( stall_timeout_ms ) * 1000000 )
+						{
+							read_error = "Video stalled";
+							break;
+						}
+					}
+
+					bool keep_going = true;
+					if ( packet->stream_index == session.m_video_index )
+						keep_going = session.decode_video( *this, packet, frame );
+					else if ( packet->stream_index == session.m_audio_index )
+						keep_going = session.decode_audio( *this, packet, frame );
+					else if ( packet->stream_index == session.m_subtitle_index )
+						session.decode_subtitle( *this, packet );
+
+					av_packet_unref( packet );
+
+					if ( !keep_going )
+					{
+						if ( !this->m_stop_requested.load( ) )
+							read_error = "Stream interrupted";
+						break;
+					}
+
+					if ( session.m_video_index < 0 && !this->wait_audio_space( ) )
+						break;
+				}
+			}
+
+			if ( packet != nullptr )
+				av_packet_free( &packet );
+			if ( frame != nullptr )
+				av_frame_free( &frame );
+			this->m_io_deadline_ns.store( 0 );
+
+			this->m_playback_done.store( true );
+			this->m_started.store( false );
+			{
+				std::lock_guard< std::mutex > lock( this->m_audio_mutex );
+				this->m_audio_samples.clear( );
+				this->m_audio_pts_valid = false;
+				this->m_audio_trim_enabled = false;
+			}
+			session.clear_video_queue( );
+			session.wake( );
+			this->m_control_condition.notify_all( );
+
+			if ( this->m_presentation_thread.joinable( ) )
+				this->m_presentation_thread.join( );
+			if ( this->m_audio_thread.joinable( ) )
+				this->m_audio_thread.join( );
+
+			session.close( );
+			if ( this->m_stop_requested.load( ) )
+				break;
+
+			const std::string message = read_error.empty( ) ? std::string( "Stream ended" ) : read_error;
+			this->set_reconnecting( message );
+			if ( this->m_attempt_has_frame.load( ) )
+				retry_attempt = 0;
+			{
+				std::unique_lock< std::mutex > lock( this->m_control_mutex );
+				this->m_control_condition.wait_for( lock, std::chrono::milliseconds( reconnect_delay_ms( retry_attempt ) ), [ this ]
+				{
+					return this->m_stop_requested.load( );
+				} );
+			}
+			retry_attempt = std::min( retry_attempt + 1, 3 );
 		}
 
-		if ( packet != nullptr )
-			av_packet_free( &packet );
-		if ( frame != nullptr )
-			av_frame_free( &frame );
-
+		this->m_io_deadline_ns.store( 0 );
 		this->m_playback_done.store( true );
 		this->m_control_condition.notify_all( );
-
 		session.wake( );
 	}
 
@@ -1170,7 +1809,11 @@ namespace jaketv
 		}
 
 		if ( filled < total_floats )
+		{
+			if ( this->m_started.load( ) && !this->m_paused.load( ) )
+				this->m_stat_audio_underruns.fetch_add( 1 );
 			memset( samples + filled, 0, ( total_floats - filled ) * sizeof( float ) );
+		}
 
 		const float gain = this->m_muted.load( ) ? 0.0f : this->m_volume.load( );
 		for ( std::size_t i = 0; i < total_floats; i++ )
@@ -1370,6 +2013,7 @@ namespace jaketv
 					const double late_seconds = this->audio_clock_now( ) - pts;
 					if ( late_seconds > static_cast< double >( max_video_late_ms ) * 0.001 )
 					{
+						this->m_stat_frames_dropped.fetch_add( 1 );
 						av_frame_free( &frame );
 						continue;
 					}
@@ -1406,11 +2050,13 @@ namespace jaketv
 				const long long late_ms = std::chrono::duration_cast< std::chrono::milliseconds >( std::chrono::steady_clock::now( ) - due_wall ).count( );
 				if ( late_ms > max_video_late_ms )
 				{
+					this->m_stat_frames_dropped.fetch_add( 1 );
 					av_frame_free( &frame );
 					continue;
 				}
 			}
 
+			session.update_subtitle( *this, pts );
 			session.publish_video( *this, frame );
 			av_frame_free( &frame );
 		}
@@ -1760,6 +2406,28 @@ namespace jaketv
 
 		this->m_state.store( e_playback_state::playback_state_error );
 		this->m_control_condition.notify_all( );
+	}
+
+	void c_player::set_reconnecting( const std::string& message )
+	{
+		{
+			std::lock_guard< std::mutex > lock( this->m_error_mutex );
+			this->m_error = message;
+		}
+
+		const e_playback_state previous = this->m_state.exchange( e_playback_state::playback_state_reconnecting );
+		if ( previous != e_playback_state::playback_state_reconnecting )
+			this->m_stat_reconnects.fetch_add( 1 );
+		this->m_control_condition.notify_all( );
+	}
+
+	void c_player::set_subtitle_text( const std::string& text )
+	{
+		std::lock_guard< std::mutex > lock( this->m_subtitle_text_mutex );
+		if ( this->m_subtitle_text == text )
+			return;
+
+		this->m_subtitle_text = text;
 	}
 
 	void c_player::release_texture( )

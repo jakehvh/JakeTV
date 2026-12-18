@@ -51,22 +51,31 @@
     <ClCompile Include="src\menu\win95\win95.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\core\xtream_service.cpp">
+    <ClCompile Include="src\core\xtream_service\xtream_service.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\core\account_store.cpp">
+    <ClCompile Include="src\core\account_store\account_store.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\core\app_icon.cpp">
+    <ClCompile Include="src\core\app_icon\app_icon.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\core\icon_cache.cpp">
+    <ClCompile Include="src\core\epg_cache\epg_cache.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\core\media_player.cpp">
+    <ClCompile Include="src\core\favorites_store\favorites_store.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="src\core\update_checker.cpp">
+    <ClCompile Include="src\core\icon_cache\icon_cache.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\core\live_state_store\live_state_store.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\core\media_player\media_player.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\core\update_checker\update_checker.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\utils\dependencies\image\image.cpp">
@@ -143,25 +152,34 @@
     <ClInclude Include="src\menu\win95\win95.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\core\xtream_service.hpp">
+    <ClInclude Include="src\core\xtream_service\xtream_service.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\app_resource.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\core\account_store.hpp">
+    <ClInclude Include="src\core\account_store\account_store.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\core\app_icon.hpp">
+    <ClInclude Include="src\core\app_icon\app_icon.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\core\icon_cache.hpp">
+    <ClInclude Include="src\core\epg_cache\epg_cache.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\core\media_player.hpp">
+    <ClInclude Include="src\core\favorites_store\favorites_store.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\core\update_checker.hpp">
+    <ClInclude Include="src\core\icon_cache\icon_cache.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\core\live_state_store\live_state_store.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\core\media_player\media_player.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\core\update_checker\update_checker.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\utils\dependencies\image\image.hpp">

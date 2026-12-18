@@ -7,8 +7,11 @@
 #include "menu.hpp"
 #include "player.hpp"
 #include "win95/win95.hpp"
-#include "../core/icon_cache.hpp"
-#include "../core/xtream_service.hpp"
+#include "../core/epg_cache/epg_cache.hpp"
+#include "../core/favorites_store/favorites_store.hpp"
+#include "../core/icon_cache/icon_cache.hpp"
+#include "../core/live_state_store/live_state_store.hpp"
+#include "../core/xtream_service/xtream_service.hpp"
 #include "../worker/worker.hpp"
 #include "../utils/dependencies/imgui/imgui_internal.h"
 
@@ -20,6 +23,7 @@
 #include <ctime>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -32,7 +36,7 @@ namespace jaketv::menu::guide
 		const float toolbar_h = 26.0f;
 		const float ruler_h = 24.0f;
 		const float row_h = 42.0f;
-		const float channel_col_w = 190.0f;
+		const float channel_col_w = 230.0f;
 		const float scrollbar_size = 16.0f;
 		const float details_h = 68.0f;
 		const float gap = 4.0f;
@@ -42,6 +46,14 @@ namespace jaketv::menu::guide
 		{
 			int m_state = 0;
 			std::vector< xtream::epg_program_t > m_programs{ };
+		};
+
+		struct program_result_t
+		{
+			const xtream::live_stream_t* m_stream = nullptr;
+			int m_program = -1;
+			std::int64_t m_start = 0;
+			std::int64_t m_stop = 0;
 		};
 
 		struct guide_state_t
@@ -57,10 +69,21 @@ namespace jaketv::menu::guide
 			std::int64_t m_epg_min = 0;
 			std::int64_t m_epg_max = 0;
 			int m_epg_generation = 0;
+			int m_epg_pending = 0;
 			bool m_focus_search = false;
 			bool m_scroll_to_selection = false;
+			bool m_favorites_only = false;
+			std::string m_category_id{ };
+			float m_category_scroll_y = 0.0f;
+			bool m_search_programs = false;
+			bool m_program_search_requested = false;
+			bool m_program_search_dirty = true;
+			bool m_program_results_truncated = false;
+			float m_program_scroll_y = 0.0f;
 			char m_search[ 128 ]{ };
+			std::unordered_set< int > m_favorites{ };
 			std::vector< const xtream::live_stream_t* > m_view{ };
+			std::vector< program_result_t > m_program_results{ };
 			std::unordered_map< int, epg_channel_t > m_epg{ };
 		};
 
@@ -73,6 +96,11 @@ namespace jaketv::menu::guide
 		char lower_ascii( char c )
 		{
 			return c >= 'A' && c <= 'Z' ? static_cast< char >( c - 'A' + 'a' ) : c;
+		}
+
+		bool is_favorite( const guide_state_t& st, int stream_id )
+		{
+			return st.m_favorites.find( stream_id ) != st.m_favorites.end( );
 		}
 
 		bool contains_query( const std::string& text, const std::string& query )
@@ -110,6 +138,10 @@ namespace jaketv::menu::guide
 
 			for ( const xtream::live_stream_t& stream : all_streams )
 			{
+				if ( st.m_favorites_only && !is_favorite( st, stream.m_stream_id ) )
+					continue;
+				if ( !st.m_category_id.empty( ) && stream.m_category_id != st.m_category_id )
+					continue;
 				if ( !query.empty( ) && !contains_query( stream.m_name, query ) && !contains_query( std::to_string( stream.m_num ), query ) )
 					continue;
 
@@ -117,6 +149,66 @@ namespace jaketv::menu::guide
 			}
 
 			st.m_view_dirty = false;
+		}
+
+		bool toggle_favorite( guide_state_t& st, const std::vector< xtream::live_stream_t >& all_streams, int stream_id )
+		{
+			if ( xtream_service.login_state( ) != e_login_state::login_state_logged_in )
+				return false;
+
+			const bool favorite = favorites_store.toggle( xtream_service.account( ), stream_id );
+			if ( favorite )
+				st.m_favorites.insert( stream_id );
+			else
+				st.m_favorites.erase( stream_id );
+
+			if ( st.m_favorites_only && !favorite )
+			{
+				rebuild_view( st, all_streams );
+				st.m_selected_channel = -1;
+				st.m_selected_program = -1;
+				st.m_scroll_y = 0.0f;
+			}
+
+			return favorite;
+		}
+
+		void save_filters( const guide_state_t& st )
+		{
+			if ( xtream_service.login_state( ) != e_login_state::login_state_logged_in )
+				return;
+
+			live_state_store.set_filters( xtream_service.account( ), st.m_category_id, st.m_favorites_only, st.m_search_programs, st.m_search );
+		}
+
+		ImVec2 favorite_star_center( ImVec2 channel_b, float ry )
+		{
+			return ImVec2( channel_b.x - 14.0f, ry + row_h * 0.5f );
+		}
+
+		bool favorite_star_hovered( ImVec2 mouse, ImVec2 center )
+		{
+			return mouse.x >= center.x - 11.0f && mouse.x <= center.x + 11.0f && mouse.y >= center.y - 11.0f && mouse.y <= center.y + 11.0f;
+		}
+
+		void draw_favorite_star( ImDrawList* dl, ImVec2 center, ImColor fill, ImColor outline, bool filled )
+		{
+			const float pi = 3.14159265358979323846f;
+			ImVec2 points[ 10 ]{ };
+			for ( int i = 0; i < 10; i++ )
+			{
+				const float radius = i % 2 == 0 ? 6.5f : 2.8f;
+				const float angle = -pi * 0.5f + static_cast< float >( i ) * pi / 5.0f;
+				points[ i ] = ImVec2( center.x + std::cos( angle ) * radius, center.y + std::sin( angle ) * radius );
+			}
+
+			if ( filled )
+			{
+				for ( int i = 0; i < 10; i++ )
+					dl->AddTriangleFilled( center, points[ i ], points[ ( i + 1 ) % 10 ], fill );
+			}
+
+			dl->AddPolyline( points, 10, outline, ImDrawFlags_Closed, 1.0f );
 		}
 
 		epg_channel_t* find_epg( guide_state_t& st, int stream_id )
@@ -138,23 +230,121 @@ namespace jaketv::menu::guide
 			return channel->m_programs;
 		}
 
-		void on_epg_loaded( int session, int generation, int stream_id, bool ok, const std::vector< xtream::epg_program_t >& programs )
+		void rebuild_program_results( guide_state_t& st, const std::vector< xtream::live_stream_t >& all_streams, double now_sec )
 		{
-			guide_state_t& st = state( );
-			if ( session != st.m_session || generation != st.m_epg_generation )
+			st.m_program_search_dirty = false;
+			st.m_program_results.clear( );
+			st.m_program_results_truncated = false;
+			if ( st.m_search[ 0 ] == '\0' )
 				return;
 
-			const auto it = st.m_epg.find( stream_id );
-			if ( it == st.m_epg.end( ) )
+			std::string query( st.m_search );
+			for ( char& c : query )
+				c = lower_ascii( c );
+
+			for ( const xtream::live_stream_t& stream : all_streams )
+			{
+				if ( st.m_favorites_only && !is_favorite( st, stream.m_stream_id ) )
+					continue;
+				if ( !st.m_category_id.empty( ) && stream.m_category_id != st.m_category_id )
+					continue;
+
+				const auto it = st.m_epg.find( stream.m_stream_id );
+				if ( it == st.m_epg.end( ) || it->second.m_state != 2 )
+					continue;
+
+				const std::vector< xtream::epg_program_t >& programs = it->second.m_programs;
+				for ( int pi = 0; pi < static_cast< int >( programs.size( ) ); pi++ )
+				{
+					const xtream::epg_program_t& program = programs[ pi ];
+					if ( !contains_query( program.m_title, query ) && !contains_query( program.m_description, query ) )
+						continue;
+
+					program_result_t result{ };
+					result.m_stream = &stream;
+					result.m_program = pi;
+					result.m_start = program.m_start;
+					result.m_stop = program.m_stop;
+					st.m_program_results.push_back( result );
+				}
+			}
+
+			const auto rank = [ now_sec ]( const program_result_t& result )
+			{
+				if ( result.m_start <= now_sec && now_sec < result.m_stop )
+					return 0;
+				return result.m_start > now_sec ? 1 : 2;
+			};
+
+			std::sort( st.m_program_results.begin( ), st.m_program_results.end( ), [ &rank ]( const program_result_t& a, const program_result_t& b )
+			{
+				const int ra = rank( a );
+				const int rb = rank( b );
+				if ( ra != rb )
+					return ra < rb;
+				if ( ra == 2 )
+				{
+					if ( a.m_stop != b.m_stop )
+						return a.m_stop > b.m_stop;
+				}
+				else if ( a.m_start != b.m_start )
+				{
+					return a.m_start < b.m_start;
+				}
+
+				if ( a.m_stream->m_stream_id != b.m_stream->m_stream_id )
+					return a.m_stream->m_stream_id < b.m_stream->m_stream_id;
+				return a.m_program < b.m_program;
+			} );
+
+			const std::size_t limit = 500;
+			if ( st.m_program_results.size( ) > limit )
+			{
+				st.m_program_results.resize( limit );
+				st.m_program_results_truncated = true;
+			}
+		}
+
+		void jump_to_program( guide_state_t& st, const std::vector< xtream::live_stream_t >& all_streams, const program_result_t& result, double now_sec )
+		{
+			if ( result.m_stream == nullptr )
 				return;
 
-			epg_channel_t& entry = it->second;
-			entry.m_state = ok ? 2 : 3;
-			entry.m_programs = programs;
+			const int stream_id = result.m_stream->m_stream_id;
+			st.m_search[ 0 ] = '\0';
+			st.m_search_programs = false;
+			st.m_program_search_requested = false;
+			st.m_program_search_dirty = true;
+			st.m_program_results.clear( );
+			st.m_program_scroll_y = 0.0f;
 
-			if ( !ok )
+			if ( st.m_favorites_only && !is_favorite( st, stream_id ) )
+				st.m_favorites_only = false;
+			rebuild_view( st, all_streams );
+			save_filters( st );
+
+			int row = -1;
+			for ( int i = 0; i < static_cast< int >( st.m_view.size( ) ); i++ )
+			{
+				if ( st.m_view[ i ]->m_stream_id == stream_id )
+				{
+					row = i;
+					break;
+				}
+			}
+			if ( row < 0 )
 				return;
 
+			st.m_selected_channel = row;
+			st.m_selected_program = result.m_program;
+			st.m_scroll_to_selection = true;
+
+			if ( result.m_start <= now_sec && now_sec < result.m_stop )
+				player::open( *result.m_stream );
+		}
+
+		void add_epg_range( guide_state_t& st, const std::vector< xtream::epg_program_t >& programs )
+		{
 			for ( const xtream::epg_program_t& program : programs )
 			{
 				if ( st.m_epg_min == 0 || program.m_start < st.m_epg_min )
@@ -162,6 +352,34 @@ namespace jaketv::menu::guide
 				if ( program.m_stop > st.m_epg_max )
 					st.m_epg_max = program.m_stop;
 			}
+		}
+
+		void on_epg_loaded( int session, int generation, int stream_id, bool ok, const std::vector< xtream::epg_program_t >& programs )
+		{
+			guide_state_t& st = state( );
+			if ( session != st.m_session || generation != st.m_epg_generation )
+				return;
+
+			if ( st.m_epg_pending > 0 )
+				st.m_epg_pending--;
+
+			const auto it = st.m_epg.find( stream_id );
+			if ( it != st.m_epg.end( ) )
+			{
+				epg_channel_t& entry = it->second;
+				entry.m_state = ok ? 2 : 3;
+				entry.m_programs = programs;
+				st.m_program_search_dirty = true;
+
+				if ( ok )
+				{
+					epg_cache.store( xtream_service.account( ), stream_id, programs );
+					add_epg_range( st, programs );
+				}
+			}
+
+			if ( st.m_epg_pending == 0 )
+				epg_cache.flush( );
 		}
 
 		void request_epg( const xtream::live_stream_t& stream )
@@ -175,11 +393,23 @@ namespace jaketv::menu::guide
 			entry.m_state = 1;
 
 			const xtream::account_t account = xtream_service.account( );
+			std::vector< xtream::epg_program_t > cached{ };
+			if ( epg_cache.lookup( account, stream.m_stream_id, cached ) )
+			{
+				entry.m_state = 2;
+				entry.m_programs = std::move( cached );
+				st.m_program_search_dirty = true;
+				add_epg_range( st, entry.m_programs );
+				return;
+			}
+
+			st.m_epg_pending++;
 			const int session = st.m_session;
 			const int generation = st.m_epg_generation;
 			const int stream_id = stream.m_stream_id;
 
-			worker.submit( [ account, session, generation, stream_id ]
+			c_worker& queue = settings.m_epg_multithreaded ? epg_worker : worker;
+			queue.submit( [ account, session, generation, stream_id ]
 			{
 				xtream::c_client client( account );
 				std::vector< xtream::epg_program_t > programs{ };
@@ -422,6 +652,253 @@ namespace jaketv::menu::guide
 			ImGui::PopID( );
 		}
 
+		void render_program_results( guide_state_t& st, const std::vector< xtream::live_stream_t >& all_streams, ImDrawList* dl, ImVec2 panel_a, ImVec2 panel_b, double now_sec, float lh )
+		{
+			dl->AddRectFilled( panel_a, panel_b, c_field_bg );
+			draw_sunken( dl, panel_a, panel_b );
+
+			const ImVec2 view_a( panel_a.x + 1.0f, panel_a.y + 1.0f );
+			const ImVec2 view_b( panel_b.x - scrollbar_size - 1.0f, panel_b.y - 1.0f );
+			const float view_w = view_b.x - view_a.x;
+			const float view_h = view_b.y - view_a.y;
+			const float content_h = static_cast< float >( st.m_program_results.size( ) ) * row_h;
+			const float max_scroll = std::max( 0.0f, content_h - view_h );
+			const bool window_hovered = ImGui::IsWindowHovered( );
+			const ImVec2 mouse = ImGui::GetIO( ).MousePos;
+
+			ImVec2 player_min{ };
+			ImVec2 player_max{ };
+			const bool player_open = player::overlay_rect( panel_a, panel_b, player_min, player_max );
+			const bool mouse_over_player = player_open && mouse.x >= player_min.x && mouse.x <= player_max.x && mouse.y >= player_min.y && mouse.y <= player_max.y;
+
+			if ( window_hovered && !mouse_over_player && ImGui::IsMouseHoveringRect( view_a, view_b, false ) )
+				st.m_program_scroll_y -= ImGui::GetIO( ).MouseWheel * row_h * 3.0f;
+			st.m_program_scroll_y = std::clamp( st.m_program_scroll_y, 0.0f, max_scroll );
+
+			float scroll_value = st.m_program_scroll_y;
+			draw_scrollbar( dl, true, ImVec2( panel_b.x - scrollbar_size, panel_a.y + 1.0f ), ImVec2( panel_b.x - 1.0f, panel_b.y - 1.0f ), &scroll_value, max_scroll, view_h, content_h, row_h, "##program_vscroll" );
+			st.m_program_scroll_y = std::clamp( scroll_value, 0.0f, max_scroll );
+
+			dl->PushClipRect( view_a, view_b, true );
+			if ( st.m_program_results.empty( ) )
+			{
+				bool epg_pending = false;
+				for ( const xtream::live_stream_t& stream : all_streams )
+				{
+					const auto it = st.m_epg.find( stream.m_stream_id );
+					if ( it == st.m_epg.end( ) || it->second.m_state < 2 )
+					{
+						epg_pending = true;
+						break;
+					}
+				}
+
+				const char* message = epg_pending ? "Searching guide..." : "No programs match your search";
+				const ImVec2 message_size = ImGui::CalcTextSize( message );
+				dl->AddText( ImVec2( std::floor( view_a.x + ( view_w - message_size.x ) * 0.5f ), std::floor( view_a.y + ( view_h - message_size.y ) * 0.5f ) ), c_disabled, message );
+			}
+			else
+			{
+				const int first = std::max( 0, static_cast< int >( std::floor( st.m_program_scroll_y / row_h ) ) );
+				const int last = std::min( static_cast< int >( st.m_program_results.size( ) ) - 1, static_cast< int >( std::ceil( ( st.m_program_scroll_y + view_h ) / row_h ) ) );
+				for ( int row = first; row <= last; row++ )
+				{
+					const program_result_t& result = st.m_program_results[ row ];
+					const std::vector< xtream::epg_program_t >& programs = programs_for( st, result.m_stream->m_stream_id );
+					if ( result.m_program < 0 || result.m_program >= static_cast< int >( programs.size( ) ) )
+						continue;
+
+					const xtream::epg_program_t& program = programs[ result.m_program ];
+					const float ry = view_a.y + static_cast< float >( row ) * row_h - st.m_program_scroll_y;
+					const ImVec2 row_a( view_a.x, ry );
+					const ImVec2 row_b( view_b.x, ry + row_h );
+					if ( row > 0 )
+						px( dl, view_a.x + 4.0f, std::floor( ry ), view_w - 8.0f, 1.0f, mix_color( c_field_bg, c_text, 0.18f ) );
+
+					const bool hovered = window_hovered && !mouse_over_player && ImGui::IsMouseHoveringRect( row_a, row_b, false );
+					if ( hovered )
+					{
+						dl->AddRectFilled( row_a, row_b, c_face );
+						px( dl, row_a.x + 2.0f, ry + 2.0f, 3.0f, row_h - 4.0f, c_select );
+					}
+
+					const bool live = program.m_start <= now_sec && now_sec < program.m_stop;
+					const char* live_text = "LIVE";
+					const float live_w = live ? ImGui::CalcTextSize( live_text ).x + 10.0f : 0.0f;
+					const float text_x = view_a.x + 9.0f;
+					const float text_w = ( view_b.x - 7.0f - ( live ? live_w + 6.0f : 0.0f ) ) - text_x;
+					add_clipped_text( dl, ImVec2( text_x, ry + 3.0f ), c_text, program.m_title.c_str( ), text_w );
+
+					char range_buf[ 64 ]{ };
+					format_time_range( program.m_start, program.m_stop, range_buf, sizeof( range_buf ) );
+					char meta_buf[ 256 ]{ };
+					std::snprintf( meta_buf, sizeof( meta_buf ), "%s  -  %s", result.m_stream->m_name.c_str( ), range_buf );
+					add_clipped_text( dl, ImVec2( text_x, ry + 3.0f + lh + 1.0f ), c_disabled, meta_buf, text_w );
+
+					if ( live )
+					{
+						const ImVec2 badge_a( view_b.x - live_w - 6.0f, ry + 4.0f );
+						const ImVec2 badge_b( view_b.x - 6.0f, ry + 4.0f + lh + 2.0f );
+						dl->AddRectFilled( badge_a, badge_b, c_select );
+						dl->AddText( ImVec2( std::floor( badge_a.x + 5.0f ), std::floor( badge_a.y + 1.0f ) ), c_select_text, live_text );
+					}
+				}
+			}
+			dl->PopClipRect( );
+
+			const bool left_click = window_hovered && !mouse_over_player && ImGui::IsMouseClicked( 0 );
+			bool jumped = false;
+			program_result_t clicked_result{ };
+			if ( left_click && !st.m_program_results.empty( ) && ImGui::IsMouseHoveringRect( view_a, view_b, false ) )
+			{
+				const int row = static_cast< int >( std::floor( ( mouse.y - view_a.y + st.m_program_scroll_y ) / row_h ) );
+				if ( row >= 0 && row < static_cast< int >( st.m_program_results.size( ) ) )
+				{
+					clicked_result = st.m_program_results[ row ];
+					jumped = true;
+				}
+			}
+			if ( jumped )
+				jump_to_program( st, all_streams, clicked_result, now_sec );
+
+			player::render_overlay( panel_a, panel_b );
+		}
+
+		bool category_combo( const char* id, ImVec2 pos, float width, float height, const std::vector< xtream::category_t >& categories, std::string& selected_id, float& scroll_y )
+		{
+			const char* preview = selected_id.empty( ) ? "All categories" : selected_id.c_str( );
+			if ( !selected_id.empty( ) )
+			{
+				for ( const xtream::category_t& category : categories )
+				{
+					if ( category.m_id == selected_id )
+					{
+						preview = category.m_name.empty( ) ? category.m_id.c_str( ) : category.m_name.c_str( );
+						break;
+					}
+				}
+			}
+
+			const float lh = ImGui::GetTextLineHeight( );
+			ImGui::SetCursorScreenPos( pos );
+			ImGui::PushID( id );
+			ImGui::SetNextItemAllowOverlap( );
+			const bool clicked = ImGui::InvisibleButton( "##category", ImVec2( width, height ) );
+			ImGui::PopID( );
+			if ( clicked )
+			{
+				scroll_y = 0.0f;
+				ImGui::OpenPopup( id );
+			}
+
+			ImDrawList* dl = ImGui::GetWindowDrawList( );
+			const ImVec2 a = pos;
+			const ImVec2 b( pos.x + width, pos.y + height );
+			dl->AddRectFilled( a, b, c_field_bg );
+			draw_sunken( dl, a, b );
+			add_clipped_text( dl, ImVec2( a.x + 4.0f, std::floor( a.y + ( height - lh ) * 0.5f ) ), c_text, preview, width - 26.0f );
+
+			const ImVec2 aa( b.x - 20.0f, a.y + 2.0f );
+			const ImVec2 ab( b.x - 2.0f, b.y - 2.0f );
+			dl->AddRectFilled( aa, ab, c_face );
+			draw_raised( dl, aa, ab );
+			const float acx = std::floor( ( aa.x + ab.x ) * 0.5f );
+			const float acy = std::floor( ( aa.y + ab.y ) * 0.5f );
+			px( dl, acx - 3.0f, acy - 1.0f, 7.0f, 1.0f, c_text );
+			px( dl, acx - 2.0f, acy, 5.0f, 1.0f, c_text );
+			px( dl, acx - 1.0f, acy + 1.0f, 3.0f, 1.0f, c_text );
+			px( dl, acx, acy + 2.0f, 1.0f, 1.0f, c_text );
+
+			const float item_h = lh + 4.0f;
+			const int item_count = static_cast< int >( categories.size( ) ) + 1;
+			const float total_h = static_cast< float >( item_count ) * item_h;
+			const float list_h = static_cast< float >( std::min( item_count, 16 ) ) * item_h;
+			const float max_scroll = std::max( 0.0f, total_h - list_h );
+			const bool need_scroll = max_scroll > 0.0f;
+
+			bool changed = false;
+			ImGui::SetNextWindowPos( ImVec2( a.x, b.y ) );
+			ImGui::SetNextWindowSize( ImVec2( width, list_h + 2.0f ) );
+			ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 1.0f, 1.0f ) );
+			ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 0.0f, 0.0f ) );
+			ImGui::PushStyleColor( ImGuiCol_PopupBg, c_field_bg.Value );
+			if ( ImGui::BeginPopup( id ) )
+			{
+				ImGui::Dummy( ImVec2( width - 2.0f, list_h ) );
+				ImDrawList* pdl = ImGui::GetWindowDrawList( );
+				const ImVec2 pp = ImGui::GetWindowPos( );
+				const ImVec2 popup_b( pp.x + width, pp.y + list_h + 2.0f );
+				pdl->AddRect( pp, popup_b, c_black, 0.0f, 0, 1.0f );
+
+				const ImVec2 content_a( pp.x + 1.0f, pp.y + 1.0f );
+				const ImVec2 content_b( pp.x + width - 1.0f, pp.y + list_h + 1.0f );
+				const float view_w = content_b.x - content_a.x;
+				const float list_w = view_w - ( need_scroll ? scrollbar_size : 0.0f );
+				const ImVec2 list_a = content_a;
+				const ImVec2 list_b( content_a.x + list_w, content_b.y );
+				const ImVec2 mouse = ImGui::GetIO( ).MousePos;
+
+				if ( ImGui::IsWindowHovered( ) && ImGui::IsMouseHoveringRect( content_a, content_b, false ) )
+					scroll_y -= ImGui::GetIO( ).MouseWheel * item_h * 3.0f;
+				scroll_y = std::clamp( scroll_y, 0.0f, max_scroll );
+
+				if ( need_scroll )
+				{
+					float scroll_value = scroll_y;
+					draw_scrollbar( pdl, true, ImVec2( content_b.x - scrollbar_size, content_a.y ), content_b, &scroll_value, max_scroll, list_h, total_h, item_h, "##category_scroll" );
+					scroll_y = std::clamp( scroll_value, 0.0f, max_scroll );
+				}
+
+				const int first = std::max( 0, static_cast< int >( std::floor( scroll_y / item_h ) ) );
+				const int last = std::min( item_count - 1, static_cast< int >( std::ceil( ( scroll_y + list_h ) / item_h ) ) );
+				int hovered_index = -1;
+				pdl->PushClipRect( list_a, list_b, true );
+				for ( int i = first; i <= last; i++ )
+				{
+					const char* label = "All categories";
+					bool selected = selected_id.empty( );
+					if ( i > 0 )
+					{
+						const xtream::category_t& category = categories[ i - 1 ];
+						label = category.m_name.empty( ) ? category.m_id.c_str( ) : category.m_name.c_str( );
+						selected = !selected_id.empty( ) && category.m_id == selected_id;
+					}
+
+					const float ry = list_a.y + static_cast< float >( i ) * item_h - scroll_y;
+					const ImVec2 row_a( list_a.x, ry );
+					const ImVec2 row_b( list_b.x, ry + item_h );
+					const bool hovered = mouse.x >= row_a.x && mouse.x <= row_b.x && mouse.y >= row_a.y && mouse.y <= row_b.y && mouse.y >= list_a.y && mouse.y <= list_b.y;
+					if ( hovered )
+						hovered_index = i;
+
+					const ImColor bg = hovered ? c_select : ( selected ? c_face : c_field_bg );
+					const ImColor fg = hovered ? c_select_text : c_text;
+					pdl->AddRectFilled( row_a, row_b, bg );
+					if ( selected && !hovered )
+						px( pdl, row_a.x + 2.0f, row_a.y + 2.0f, 2.0f, item_h - 4.0f, c_select );
+					add_clipped_text( pdl, ImVec2( row_a.x + 8.0f, std::floor( row_a.y + ( item_h - lh ) * 0.5f ) ), fg, label, list_w - 12.0f );
+				}
+				pdl->PopClipRect( );
+
+				const bool list_hovered = ImGui::IsWindowHovered( ) && mouse.x >= list_a.x && mouse.x <= list_b.x && mouse.y >= list_a.y && mouse.y <= list_b.y;
+				if ( list_hovered && hovered_index >= 0 && ImGui::IsMouseClicked( 0 ) )
+				{
+					if ( hovered_index == 0 )
+						selected_id.clear( );
+					else
+						selected_id = categories[ hovered_index - 1 ].m_id;
+					scroll_y = 0.0f;
+					changed = true;
+					ImGui::CloseCurrentPopup( );
+				}
+
+				ImGui::EndPopup( );
+			}
+			ImGui::PopStyleColor( );
+			ImGui::PopStyleVar( 2 );
+			return changed;
+		}
+
 		void ensure_selection_visible( guide_state_t& st, const std::vector< const xtream::live_stream_t* >& streams, float view_h, double view_span )
 		{
 			if ( st.m_selected_channel < 0 || st.m_selected_channel >= static_cast< int >( streams.size( ) ) )
@@ -459,9 +936,11 @@ namespace jaketv::menu::guide
 		if ( st.m_session == session )
 			return;
 
+		epg_cache.flush( );
 		st.m_session = session;
 		st.m_epg.clear( );
 		st.m_epg_generation++;
+		st.m_epg_pending = 0;
 		clear_icons( );
 		player::reset( );
 		st.m_selected_channel = -1;
@@ -473,8 +952,79 @@ namespace jaketv::menu::guide
 		st.m_epg_max = 0;
 		st.m_focus_search = false;
 		st.m_scroll_to_selection = false;
+		st.m_favorites_only = false;
+		st.m_category_id.clear( );
+		st.m_category_scroll_y = 0.0f;
+		st.m_search_programs = false;
+		st.m_program_search_requested = false;
+		st.m_program_search_dirty = true;
+		st.m_program_results_truncated = false;
+		st.m_program_scroll_y = 0.0f;
 		st.m_search[ 0 ] = '\0';
+		st.m_favorites.clear( );
 		st.m_view.clear( );
+		st.m_program_results.clear( );
+
+		if ( xtream_service.login_state( ) == e_login_state::login_state_logged_in )
+		{
+			const xtream::account_t account = xtream_service.account( );
+			const auto& ids = favorites_store.favorites( account );
+			st.m_favorites.insert( ids.begin( ), ids.end( ) );
+
+			const live_profile_state_t saved = live_state_store.get( account );
+			bool category_cleared = false;
+			if ( !saved.m_category_id.empty( ) )
+			{
+				bool category_valid = false;
+				for ( const xtream::category_t& category : xtream_service.live_categories( ) )
+				{
+					if ( category.m_id == saved.m_category_id )
+					{
+						category_valid = true;
+						break;
+					}
+				}
+				if ( category_valid )
+					st.m_category_id = saved.m_category_id;
+				else
+					category_cleared = true;
+			}
+			st.m_favorites_only = saved.m_favorites_only;
+			st.m_search_programs = saved.m_search_programs;
+			std::snprintf( st.m_search, sizeof( st.m_search ), "%s", saved.m_search.c_str( ) );
+
+			rebuild_view( st, xtream_service.live_streams( ) );
+			if ( category_cleared )
+				save_filters( st );
+
+			const xtream::live_stream_t* last_stream = nullptr;
+			if ( saved.m_last_channel > 0 )
+			{
+				for ( const xtream::live_stream_t& stream : xtream_service.live_streams( ) )
+				{
+					if ( stream.m_stream_id == saved.m_last_channel )
+					{
+						last_stream = &stream;
+						break;
+					}
+				}
+			}
+
+			if ( last_stream != nullptr )
+			{
+				for ( int i = 0; i < static_cast< int >( st.m_view.size( ) ); i++ )
+				{
+					if ( st.m_view[ i ]->m_stream_id == last_stream->m_stream_id )
+					{
+						st.m_selected_channel = i;
+						st.m_scroll_to_selection = true;
+						break;
+					}
+				}
+				if ( saved.m_player_open )
+					player::open( *last_stream );
+			}
+		}
 	}
 
 	void render( ImVec2 size )
@@ -543,6 +1093,8 @@ namespace jaketv::menu::guide
 		const float plus_x = area_max.x - zoom_w;
 		const float minus_x = plus_x - btn_gap - zoom_w;
 		const float now_btn_x = minus_x - btn_gap - now_w;
+		const float category_w = 180.0f;
+		const float category_x = now_btn_x - 10.0f - category_w;
 
 		ImGui::SetCursorScreenPos( ImVec2( now_btn_x, btn_y ) );
 		const bool now_clicked = win95::button( "Now", ImVec2( now_w, btn_h ) );
@@ -553,11 +1105,13 @@ namespace jaketv::menu::guide
 		ImGui::SetCursorScreenPos( ImVec2( plus_x, btn_y ) );
 		const bool zoom_in_clicked = win95::button( "+", ImVec2( zoom_w, btn_h ) );
 
+		const bool category_changed = category_combo( "##category_filter", ImVec2( category_x, btn_y ), category_w, btn_h, xtream_service.live_categories( ), st.m_category_id, st.m_category_scroll_y );
+
 		char date_buf[ 64 ]{ };
 		format_date( static_cast< std::int64_t >( now_sec ), date_buf, sizeof( date_buf ) );
 		char title_buf[ 128 ]{ };
 		std::snprintf( title_buf, sizeof( title_buf ), "TV Guide - %s", date_buf );
-		add_clipped_text( dl, ImVec2( area_min.x + 2.0f, std::floor( area_min.y + ( toolbar_h - lh ) * 0.5f ) ), c_text, title_buf, now_btn_x - ( area_min.x + 2.0f ) - 8.0f );
+		add_clipped_text( dl, ImVec2( area_min.x + 2.0f, std::floor( area_min.y + ( toolbar_h - lh ) * 0.5f ) ), c_text, title_buf, category_x - ( area_min.x + 2.0f ) - 8.0f );
 
 		const float search_x = area_min.x + 2.0f;
 		const float search_w = 260.0f;
@@ -572,18 +1126,38 @@ namespace jaketv::menu::guide
 		ImGui::PushStyleColor( ImGuiCol_FrameBgHovered, c_field_bg.Value );
 		ImGui::PushStyleColor( ImGuiCol_FrameBgActive, c_field_bg.Value );
 		ImGui::PushStyleColor( ImGuiCol_Text, c_text.Value );
-		bool search_changed = ImGui::InputTextWithHint( "##channel_search", "Search channels...", st.m_search, sizeof( st.m_search ) );
+		bool search_changed = ImGui::InputTextWithHint( "##channel_search", st.m_search_programs ? "Search programs..." : "Search channels...", st.m_search, sizeof( st.m_search ) );
 		ImGui::PopStyleColor( 4 );
 		draw_sunken( dl, ImGui::GetItemRectMin( ), ImGui::GetItemRectMax( ) );
 
-		ImGui::SetCursorScreenPos( ImVec2( search_x + search_w + 6.0f, search_y + 0.5f ) );
+		const float clear_x = search_x + search_w + 6.0f;
+		ImGui::SetCursorScreenPos( ImVec2( clear_x, search_y + 0.5f ) );
 		if ( win95::button( "Clear", ImVec2( 48.0f, 21.0f ) ) )
 		{
 			st.m_search[ 0 ] = '\0';
 			search_changed = true;
 		}
 
-		if ( search_changed || st.m_view_dirty )
+		const char* favorites_label = "Favorites only";
+		const float favorites_w = 13.0f + 6.0f + ImGui::CalcTextSize( favorites_label ).x + 6.0f;
+		const float favorites_x = clear_x + 48.0f + 10.0f;
+		ImGui::SetCursorScreenPos( ImVec2( favorites_x, search_y + 0.5f ) );
+		const bool favorites_changed = win95::checkbox( favorites_label, &st.m_favorites_only, favorites_w );
+
+		const char* programs_label = "Programs";
+		const float programs_w = 13.0f + 6.0f + ImGui::CalcTextSize( programs_label ).x + 6.0f;
+		const float programs_x = favorites_x + favorites_w + 8.0f;
+		ImGui::SetCursorScreenPos( ImVec2( programs_x, search_y + 0.5f ) );
+		const bool programs_changed = win95::checkbox( programs_label, &st.m_search_programs, programs_w );
+
+		if ( search_changed || favorites_changed || programs_changed || category_changed )
+		{
+			st.m_program_search_dirty = true;
+			st.m_program_scroll_y = 0.0f;
+			save_filters( st );
+		}
+
+		if ( search_changed || favorites_changed || category_changed || st.m_view_dirty )
 		{
 			rebuild_view( st, all_streams );
 			st.m_selected_channel = -1;
@@ -592,13 +1166,45 @@ namespace jaketv::menu::guide
 		}
 
 		const std::vector< const xtream::live_stream_t* >& data = st.m_view;
+		const bool programs_search = st.m_search_programs && st.m_search[ 0 ] != '\0';
+		if ( programs_search )
+		{
+			if ( !st.m_program_search_requested )
+			{
+				for ( const xtream::live_stream_t& stream : all_streams )
+					request_epg( stream );
+				st.m_program_search_requested = true;
+				st.m_program_search_dirty = true;
+			}
+			if ( st.m_program_search_dirty )
+				rebuild_program_results( st, all_streams, now_sec );
+		}
 
-		if ( st.m_search[ 0 ] != '\0' )
+		const float count_x = programs_x + programs_w + 10.0f;
+		if ( programs_search )
+		{
+			char count_buf[ 64 ]{ };
+			if ( st.m_program_results_truncated )
+				std::snprintf( count_buf, sizeof( count_buf ), "500+ programs" );
+			else if ( st.m_program_results.size( ) == 1 )
+				std::snprintf( count_buf, sizeof( count_buf ), "1 program" );
+			else
+				std::snprintf( count_buf, sizeof( count_buf ), "%d programs", static_cast< int >( st.m_program_results.size( ) ) );
+			add_clipped_text( dl, ImVec2( count_x, std::floor( search_y + ( search_h - lh ) * 0.5f ) ), c_disabled, count_buf, area_max.x - count_x - 4.0f );
+		}
+		else if ( st.m_search[ 0 ] != '\0' || st.m_favorites_only || !st.m_category_id.empty( ) )
 		{
 			char count_buf[ 64 ]{ };
 			std::snprintf( count_buf, sizeof( count_buf ), "%d of %d channels", static_cast< int >( data.size( ) ), static_cast< int >( all_streams.size( ) ) );
-			const float count_x = search_x + search_w + 6.0f + 48.0f + 10.0f;
 			add_clipped_text( dl, ImVec2( count_x, std::floor( search_y + ( search_h - lh ) * 0.5f ) ), c_disabled, count_buf, area_max.x - count_x - 4.0f );
+		}
+
+		if ( programs_search )
+		{
+			const ImVec2 panel_a( area_min.x, grid_top );
+			const ImVec2 panel_b( area_max.x, area_max.y );
+			render_program_results( st, all_streams, dl, panel_a, panel_b, now_sec, lh );
+			return;
 		}
 
 		const bool popup_open = ImGui::IsPopupOpen( nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel );
@@ -737,9 +1343,18 @@ namespace jaketv::menu::guide
 			const int row = static_cast< int >( std::floor( ( mouse.y - channel_a.y + st.m_scroll_y ) / row_h ) );
 			if ( row >= 0 && row < static_cast< int >( data.size( ) ) )
 			{
-				st.m_selected_channel = row;
-				st.m_selected_program = find_program_near( programs_for( st, data[ row ]->m_stream_id ), now_sec );
-				player::open( *data[ row ] );
+				const float ry = channel_a.y + static_cast< float >( row ) * row_h - st.m_scroll_y;
+				const ImVec2 star_center = favorite_star_center( channel_b, ry );
+				if ( favorite_star_hovered( mouse, star_center ) )
+				{
+					toggle_favorite( st, all_streams, data[ row ]->m_stream_id );
+				}
+				else
+				{
+					st.m_selected_channel = row;
+					st.m_selected_program = find_program_near( programs_for( st, data[ row ]->m_stream_id ), now_sec );
+					player::open( *data[ row ] );
+				}
 			}
 		}
 
@@ -790,9 +1405,12 @@ namespace jaketv::menu::guide
 		{
 			char epg_status[ 64 ]{ };
 			std::snprintf( epg_status, sizeof( epg_status ), "Loading guide %d/%d", visible_done, visible_total );
-			const ImVec2 status_size = ImGui::CalcTextSize( epg_status );
-			const float status_x = std::max( area_min.x + 2.0f, now_btn_x - 10.0f - status_size.x );
-			dl->AddText( ImVec2( std::floor( status_x ), std::floor( area_min.y + ( toolbar_h - lh ) * 0.5f ) ), c_disabled, epg_status );
+			const float title_x = area_min.x + 2.0f;
+			const float title_w = ImGui::CalcTextSize( title_buf ).x;
+			const float status_x = std::floor( title_x + title_w + 12.0f );
+			const float status_w = category_x - 10.0f - status_x;
+			if ( status_w > 20.0f )
+				add_clipped_text( dl, ImVec2( status_x, std::floor( area_min.y + ( toolbar_h - lh ) * 0.5f ) ), c_disabled, epg_status, status_w );
 		}
 
 		const ImColor grid_minor = mix_color( c_field_bg, c_text, 0.16f );
@@ -888,7 +1506,50 @@ namespace jaketv::menu::guide
 			const ImVec2 number_size = ImGui::CalcTextSize( number_buf );
 			dl->AddText( ImVec2( std::floor( channel_a.x + 30.0f - number_size.x ), std::floor( ry + ( row_h - number_size.y ) * 0.5f ) ), c_text, number_buf );
 
-			add_clipped_text( dl, ImVec2( channel_a.x + 68.0f, std::floor( ry + ( row_h - lh ) * 0.5f ) ), c_text, ch.m_name.c_str( ), channel_b.x - channel_a.x - 68.0f - 8.0f );
+			const float name_x = channel_a.x + 68.0f;
+			const float name_w = ( channel_b.x - 29.0f ) - name_x;
+			const float name_y = ry + 3.0f;
+			add_clipped_text( dl, ImVec2( name_x, name_y ), c_text, ch.m_name.c_str( ), name_w );
+
+			const std::vector< xtream::epg_program_t >& programs = programs_for( st, ch.m_stream_id );
+			const epg_channel_t* entry = find_epg( st, ch.m_stream_id );
+			const float schedule_y = name_y + lh + 1.0f;
+			const int current_index = find_program_at( programs, now_sec );
+			if ( current_index >= 0 )
+			{
+				const xtream::epg_program_t& current = programs[ current_index ];
+				add_clipped_text( dl, ImVec2( name_x, schedule_y ), c_text, current.m_title.c_str( ), name_w );
+
+				const float bar_y = std::floor( ry + row_h - 7.0f );
+				const double duration = static_cast< double >( current.m_stop - current.m_start );
+				const float ratio = duration > 0.0 ? std::clamp( static_cast< float >( ( now_sec - current.m_start ) / duration ), 0.0f, 1.0f ) : 0.0f;
+				px( dl, name_x, bar_y, name_w, 2.0f, row_separator );
+				if ( ratio > 0.0f )
+					px( dl, name_x, bar_y, name_w * ratio, 2.0f, c_select );
+			}
+			else
+			{
+				const int next_index = find_program_near( programs, now_sec );
+				if ( next_index >= 0 && next_index < static_cast< int >( programs.size( ) ) && programs[ next_index ].m_start > now_sec )
+				{
+					std::string next_text = "Next: " + programs[ next_index ].m_title;
+					add_clipped_text( dl, ImVec2( name_x, schedule_y ), c_disabled, next_text.c_str( ), name_w );
+				}
+				else if ( entry != nullptr && entry->m_state == 1 )
+				{
+					add_clipped_text( dl, ImVec2( name_x, schedule_y ), c_disabled, "Loading guide...", name_w );
+				}
+				else if ( entry != nullptr && entry->m_state >= 2 )
+				{
+					add_clipped_text( dl, ImVec2( name_x, schedule_y ), c_disabled, programs.empty( ) ? "No guide data" : "No current program", name_w );
+				}
+			}
+
+			const ImVec2 star_center = favorite_star_center( channel_b, ry );
+			const bool favorite = is_favorite( st, ch.m_stream_id );
+			const bool star_hover = window_hovered && !mouse_over_player && favorite_star_hovered( mouse, star_center );
+			if ( favorite || star_hover || row == st.m_selected_channel )
+				draw_favorite_star( dl, star_center, c_select, favorite || star_hover ? c_text : c_disabled, favorite );
 		}
 		dl->PopClipRect( );
 
@@ -913,7 +1574,21 @@ namespace jaketv::menu::guide
 
 		if ( data.empty( ) )
 		{
-			const char* message = st.m_search[ 0 ] != '\0' ? "No channels match your search" : "No channels available";
+			const char* message = "No channels available";
+			if ( !all_streams.empty( ) )
+			{
+				if ( st.m_favorites_only && st.m_favorites.empty( ) )
+					message = "No favorite channels - click the star next to a channel to add one";
+				else if ( st.m_search[ 0 ] != '\0' && st.m_favorites_only )
+					message = "No favorite channels match your search";
+				else if ( st.m_search[ 0 ] != '\0' )
+					message = "No channels match your search";
+				else if ( st.m_favorites_only )
+					message = "No favorite channels";
+				else if ( !st.m_category_id.empty( ) )
+					message = "No channels in this category";
+			}
+
 			const ImVec2 message_size = ImGui::CalcTextSize( message );
 			dl->AddText( ImVec2( std::floor( grid_a.x + ( grid_view_w - message_size.x ) * 0.5f ), std::floor( grid_a.y + ( grid_view_h - message_size.y ) * 0.5f ) ), c_disabled, message );
 		}
@@ -996,10 +1671,14 @@ namespace jaketv::menu::guide
 					selected_program = &programs[ st.m_selected_program ];
 			}
 
+			const char* favorite_label = "Favorite";
+			const float favorite_w = 13.0f + 6.0f + ImGui::CalcTextSize( favorite_label ).x + 6.0f;
+			const float favorite_x = details_b.x - favorite_w - 8.0f;
+			const float text_x = details_a.x + 10.0f;
+			const float text_w = selected_channel != nullptr ? ( favorite_x - 8.0f ) - text_x : ( details_b.x - details_a.x ) - 20.0f;
+
 			if ( selected_channel != nullptr && selected_program != nullptr )
 			{
-				const float text_x = details_a.x + 10.0f;
-				const float text_w = ( details_b.x - details_a.x ) - 20.0f;
 				add_clipped_text( dl, ImVec2( text_x, details_a.y + 7.0f ), c_text, selected_program->m_title.c_str( ), text_w );
 
 				char range_buf[ 64 ]{ };
@@ -1012,7 +1691,16 @@ namespace jaketv::menu::guide
 			}
 			else
 			{
-				dl->AddText( ImVec2( details_a.x + 10.0f, std::floor( details_a.y + ( details_h - lh ) * 0.5f ) ), c_disabled, "Select a program to view details" );
+				dl->AddText( ImVec2( text_x, std::floor( details_a.y + ( details_h - lh ) * 0.5f ) ), c_disabled, "Select a program to view details" );
+			}
+
+			if ( selected_channel != nullptr )
+			{
+				bool favorite = is_favorite( st, selected_channel->m_stream_id );
+				const float checkbox_h = ( 13.0f > lh ? 13.0f : lh ) + 4.0f;
+				ImGui::SetCursorScreenPos( ImVec2( favorite_x, details_a.y + ( details_h - checkbox_h ) * 0.5f ) );
+				if ( win95::checkbox( favorite_label, &favorite, favorite_w ) )
+					toggle_favorite( st, all_streams, selected_channel->m_stream_id );
 			}
 		}
 
@@ -1041,11 +1729,13 @@ namespace jaketv::menu::guide
 			return;
 
 		bool exists = false;
+		std::string target_category{ };
 		for ( const xtream::live_stream_t& stream : all_streams )
 		{
 			if ( stream.m_stream_id == stream_id )
 			{
 				exists = true;
+				target_category = stream.m_category_id;
 				break;
 			}
 		}
@@ -1068,7 +1758,12 @@ namespace jaketv::menu::guide
 		if ( !in_view )
 		{
 			st.m_search[ 0 ] = '\0';
+			if ( st.m_favorites_only && !is_favorite( st, stream_id ) )
+				st.m_favorites_only = false;
+			if ( !st.m_category_id.empty( ) && target_category != st.m_category_id )
+				st.m_category_id.clear( );
 			rebuild_view( st, all_streams );
+			save_filters( st );
 		}
 
 		int row = -1;
@@ -1097,10 +1792,19 @@ namespace jaketv::menu::guide
 	void refresh_epg( )
 	{
 		guide_state_t& st = state( );
+		epg_cache.flush( );
+		if ( xtream_service.login_state( ) == e_login_state::login_state_logged_in )
+			epg_cache.clear_account( xtream_service.account( ) );
 		st.m_epg_generation++;
+		st.m_epg_pending = 0;
 		st.m_epg.clear( );
 		st.m_epg_min = 0;
 		st.m_epg_max = 0;
 		st.m_selected_program = -1;
+		st.m_program_search_requested = false;
+		st.m_program_search_dirty = true;
+		st.m_program_results_truncated = false;
+		st.m_program_scroll_y = 0.0f;
+		st.m_program_results.clear( );
 	}
 }

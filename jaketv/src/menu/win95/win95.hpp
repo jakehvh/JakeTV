@@ -28,11 +28,11 @@ namespace jaketv::menu::win95
 
 	bool button( const char* label, ImVec2 size = ImVec2( 0, 0 ) );
 	void label_text( const char* text );
-	bool checkbox( const char* label, bool* v );
+	bool checkbox( const char* label, bool* v, float width = 0.0f );
 	bool slider_float( const char* label, float* v, float v_min, float v_max, const char* fmt = "%.2f" );
 	bool combo( const char* label, int* current, const char* const items[], int count );
 	bool multi_combo( const char* label, const char* const items[], bool* selected, int count );
-	bool color_edit( const char* label, float col[ 4 ], bool alt_color = false, bool inline_layout = true );
+	bool color_edit( const char* label, float col[ 4 ], bool alt_color = false, bool inline_layout = true, bool show_alpha = true );
 	ImGuiKey vk_to_imgui_key( int vk );
 	bool keybind( const char* label, int& key, int& mode );
 

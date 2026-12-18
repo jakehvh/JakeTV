@@ -4,9 +4,11 @@
 
 #include "player.hpp"
 
+#include "menu.hpp"
 #include "win95/win95.hpp"
-#include "../core/media_player.hpp"
-#include "../core/xtream_service.hpp"
+#include "../core/live_state_store/live_state_store.hpp"
+#include "../core/media_player/media_player.hpp"
+#include "../core/xtream_service/xtream_service.hpp"
 #include "../utils/dependencies/d3d11-window/d3d11-window.hpp"
 #include "../utils/dependencies/imgui/imgui_internal.h"
 
@@ -16,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace jaketv::menu::player
 {
@@ -39,7 +42,17 @@ namespace jaketv::menu::player
 	{
 		title_icon_close = 0,
 		title_icon_fullscreen = 1,
-		title_icon_fill = 2
+		title_icon_fill = 2,
+		title_icon_options = 3
+	};
+
+	enum e_aspect_mode : std::uint8_t
+	{
+		aspect_fit = 0,
+		aspect_fill = 1,
+		aspect_stretch = 2,
+		aspect_4_3 = 3,
+		aspect_16_9 = 4
 	};
 
 	struct player_state_t
@@ -53,6 +66,9 @@ namespace jaketv::menu::player
 		float m_volume = 0.8f;
 		bool m_muted = false;
 		bool m_behind_live = false;
+		e_aspect_mode m_aspect = e_aspect_mode::aspect_fit;
+		bool m_show_stats = false;
+		ImVec2 m_options_anchor{ };
 	};
 
 	static const float margin = 10.0f;
@@ -124,7 +140,7 @@ namespace jaketv::menu::player
 	static void sync_state( player_state_t& st )
 	{
 		const e_playback_state engine_state = media_player.state( );
-		if ( engine_state == e_playback_state::playback_state_playing || engine_state == e_playback_state::playback_state_connecting )
+		if ( engine_state == e_playback_state::playback_state_playing || engine_state == e_playback_state::playback_state_connecting || engine_state == e_playback_state::playback_state_reconnecting )
 			st.m_state = e_state::state_playing;
 		else if ( engine_state == e_playback_state::playback_state_paused )
 			st.m_state = e_state::state_paused;
@@ -138,7 +154,7 @@ namespace jaketv::menu::player
 			return false;
 
 		const e_playback_state engine_state = media_player.state( );
-		return engine_state == e_playback_state::playback_state_playing || engine_state == e_playback_state::playback_state_paused || engine_state == e_playback_state::playback_state_connecting;
+		return engine_state == e_playback_state::playback_state_playing || engine_state == e_playback_state::playback_state_paused || engine_state == e_playback_state::playback_state_connecting || engine_state == e_playback_state::playback_state_reconnecting;
 	}
 
 	static void apply_control_actions( player_state_t& st, bool play_clicked, bool stop_clicked, bool live_clicked, bool mute_clicked )
@@ -161,6 +177,7 @@ namespace jaketv::menu::player
 			{
 				media_player.set_volume( st.m_volume );
 				media_player.set_muted( st.m_muted );
+				media_player.set_hardware_decoding( settings.m_hardware_decoding );
 				media_player.open( live_stream_url( st.m_stream_id ) );
 				st.m_state = e_state::state_playing;
 				st.m_behind_live = false;
@@ -178,6 +195,7 @@ namespace jaketv::menu::player
 		{
 			media_player.set_volume( st.m_volume );
 			media_player.set_muted( st.m_muted );
+			media_player.set_hardware_decoding( settings.m_hardware_decoding );
 			media_player.open( live_stream_url( st.m_stream_id ) );
 			st.m_state = e_state::state_playing;
 			st.m_behind_live = false;
@@ -187,6 +205,8 @@ namespace jaketv::menu::player
 		{
 			st.m_muted = !st.m_muted;
 			media_player.set_muted( st.m_muted );
+			settings.m_muted = st.m_muted;
+			save_settings( );
 		}
 	}
 
@@ -254,6 +274,14 @@ namespace jaketv::menu::player
 			return clicked;
 		}
 
+		if ( icon == e_title_icon::title_icon_options )
+		{
+			px( dl, x, y + 3.0f, 2.0f, 2.0f, c_text );
+			px( dl, x + 3.0f, y + 3.0f, 2.0f, 2.0f, c_text );
+			px( dl, x + 6.0f, y + 3.0f, 2.0f, 2.0f, c_text );
+			return clicked;
+		}
+
 		const float ix = 4.0f + ox;
 		const float iy = 3.0f + oy;
 		dl->AddLine( ImVec2( a.x + ix, a.y + iy ), ImVec2( b.x - ix, b.y - iy ), c_text, 1.4f );
@@ -273,7 +301,24 @@ namespace jaketv::menu::player
 		dl->AddText( ImVec2( std::floor( badge_a.x + 4.0f ), std::floor( badge_a.y + ( badge_h - lh ) * 0.5f ) ), paused ? ImColor( 0, 0, 0, 255 ) : c_white_text, badge );
 	}
 
-	static void draw_video_image( ImDrawList* dl, ID3D11ShaderResourceView* view, int width, int height, ImVec2 video_a, ImVec2 video_b )
+	static const char* aspect_label( e_aspect_mode mode )
+	{
+		switch ( mode )
+		{
+			case e_aspect_mode::aspect_fill:
+				return "Fill";
+			case e_aspect_mode::aspect_stretch:
+				return "Stretch";
+			case e_aspect_mode::aspect_4_3:
+				return "4:3";
+			case e_aspect_mode::aspect_16_9:
+				return "16:9";
+			default:
+				return "Fit";
+		}
+	}
+
+	static void draw_video_image( ImDrawList* dl, ID3D11ShaderResourceView* view, int width, int height, ImVec2 video_a, ImVec2 video_b, e_aspect_mode aspect )
 	{
 		const ImVec2 inner_a( video_a.x + 2.0f, video_a.y + 2.0f );
 		const ImVec2 inner_b( video_b.x - 2.0f, video_b.y - 2.0f );
@@ -282,13 +327,157 @@ namespace jaketv::menu::player
 		if ( inner_w <= 0.0f || inner_h <= 0.0f )
 			return;
 
+		const ImTextureRef texture( static_cast< ImTextureID >( reinterpret_cast< std::uintptr_t >( view ) ) );
+		if ( aspect == e_aspect_mode::aspect_stretch )
+		{
+			dl->AddImage( texture, inner_a, inner_b );
+			return;
+		}
+
+		if ( aspect == e_aspect_mode::aspect_4_3 || aspect == e_aspect_mode::aspect_16_9 )
+		{
+			const float target = aspect == e_aspect_mode::aspect_16_9 ? 16.0f / 9.0f : 4.0f / 3.0f;
+			float box_w = inner_w;
+			float box_h = inner_w / target;
+			if ( box_h > inner_h )
+			{
+				box_h = inner_h;
+				box_w = inner_h * target;
+			}
+
+			const ImVec2 image_a( std::floor( inner_a.x + ( inner_w - box_w ) * 0.5f ), std::floor( inner_a.y + ( inner_h - box_h ) * 0.5f ) );
+			dl->AddImage( texture, image_a, ImVec2( image_a.x + box_w, image_a.y + box_h ) );
+			return;
+		}
+
 		const float scale_x = inner_w / static_cast< float >( width );
 		const float scale_y = inner_h / static_cast< float >( height );
-		const float scale = scale_x < scale_y ? scale_x : scale_y;
+		const float scale = aspect == e_aspect_mode::aspect_fill ? ( scale_x > scale_y ? scale_x : scale_y ) : ( scale_x < scale_y ? scale_x : scale_y );
 		const float draw_w = static_cast< float >( width ) * scale;
 		const float draw_h = static_cast< float >( height ) * scale;
 		const ImVec2 image_a( std::floor( inner_a.x + ( inner_w - draw_w ) * 0.5f ), std::floor( inner_a.y + ( inner_h - draw_h ) * 0.5f ) );
-		dl->AddImage( ImTextureRef( static_cast< ImTextureID >( reinterpret_cast< std::uintptr_t >( view ) ) ), image_a, ImVec2( image_a.x + draw_w, image_a.y + draw_h ) );
+		if ( aspect == e_aspect_mode::aspect_fill )
+			dl->PushClipRect( inner_a, inner_b, true );
+		dl->AddImage( texture, image_a, ImVec2( image_a.x + draw_w, image_a.y + draw_h ) );
+		if ( aspect == e_aspect_mode::aspect_fill )
+			dl->PopClipRect( );
+	}
+
+	static void draw_subtitle_text( ImDrawList* dl, const std::string& text, ImVec2 video_a, ImVec2 video_b, float lh )
+	{
+		if ( text.empty( ) )
+			return;
+
+		const float max_w = std::max( 60.0f, ( video_b.x - video_a.x ) - 32.0f );
+		std::vector< std::string > lines{ };
+		std::size_t start = 0;
+		while ( start <= text.size( ) )
+		{
+			std::size_t end = text.find( '\n', start );
+			if ( end == std::string::npos )
+				end = text.size( );
+			const std::string source = text.substr( start, end - start );
+			std::string line{ };
+			std::size_t pos = 0;
+			while ( pos < source.size( ) )
+			{
+				while ( pos < source.size( ) && source[ pos ] == ' ' )
+					pos++;
+				std::size_t space = source.find( ' ', pos );
+				if ( space == std::string::npos )
+					space = source.size( );
+				const std::string word = source.substr( pos, space - pos );
+				if ( !word.empty( ) )
+				{
+					const std::string candidate = line.empty( ) ? word : line + " " + word;
+					if ( !line.empty( ) && ImGui::CalcTextSize( candidate.c_str( ) ).x > max_w )
+					{
+						lines.push_back( line );
+						line = word;
+					}
+					else
+					{
+						line = candidate;
+					}
+				}
+				pos = space;
+			}
+			if ( !line.empty( ) )
+				lines.push_back( line );
+			if ( end == text.size( ) )
+				break;
+			start = end + 1;
+		}
+
+		if ( lines.empty( ) )
+			return;
+		if ( lines.size( ) > 4 )
+			lines.erase( lines.begin( ), lines.begin( ) + static_cast< std::ptrdiff_t >( lines.size( ) - 4 ) );
+
+		const float center_x = ( video_a.x + video_b.x ) * 0.5f;
+		float y = video_b.y - 10.0f - static_cast< float >( lines.size( ) ) * lh;
+		for ( const std::string& line : lines )
+		{
+			if ( !line.empty( ) )
+			{
+				const ImVec2 size = ImGui::CalcTextSize( line.c_str( ) );
+				const float x = std::floor( center_x - size.x * 0.5f );
+				dl->AddRectFilled( ImVec2( x - 4.0f, y - 2.0f ), ImVec2( x + size.x + 4.0f, y + lh + 2.0f ), ImColor( 0, 0, 0, 170 ) );
+				dl->AddText( ImVec2( x, y ), c_white_text, line.c_str( ) );
+			}
+			y += lh;
+		}
+	}
+
+	static void draw_stats_overlay( ImDrawList* dl, ImVec2 video_a, ImVec2 video_b, float lh )
+	{
+		const player_stats_t stats = media_player.stats( );
+		char lines[ 5 ][ 128 ]{ };
+		int count = 0;
+		std::snprintf( lines[ count++ ], sizeof( lines[ 0 ] ), "Decoder: %s", stats.m_hardware_active ? "D3D11VA" : "Software" );
+		std::snprintf( lines[ count++ ], sizeof( lines[ 0 ] ), "%dx%d @ %.1f fps", stats.m_width, stats.m_height, stats.m_fps );
+		std::snprintf( lines[ count++ ], sizeof( lines[ 0 ] ), "Bitrate: %.2f Mbps", static_cast< double >( stats.m_bitrate_bps ) / 1000000.0 );
+		std::snprintf( lines[ count++ ], sizeof( lines[ 0 ] ), "Queue: %d f / %.2fs", static_cast< int >( stats.m_queue_frames ), stats.m_queue_seconds );
+		std::snprintf( lines[ count++ ], sizeof( lines[ 0 ] ), "Drop %llu  Under %llu  Rec %d",
+			static_cast< unsigned long long >( stats.m_frames_dropped ),
+			static_cast< unsigned long long >( stats.m_audio_underruns ),
+			stats.m_reconnects );
+
+		float text_w = 0.0f;
+		for ( int i = 0; i < count; i++ )
+			text_w = std::max( text_w, ImGui::CalcTextSize( lines[ i ] ).x );
+
+		const float pad = 6.0f;
+		const ImVec2 panel_a( video_a.x + 8.0f, video_a.y + 8.0f );
+		const ImVec2 panel_b( panel_a.x + text_w + pad * 2.0f, panel_a.y + static_cast< float >( count ) * lh + pad * 2.0f - 2.0f );
+		if ( panel_b.x > video_b.x - 4.0f || panel_b.y > video_b.y - 4.0f )
+			return;
+
+		dl->PushClipRect( video_a, video_b, true );
+		dl->AddRectFilled( panel_a, panel_b, ImColor( 0, 0, 0, 185 ) );
+		dl->AddRect( panel_a, panel_b, ImColor( 255, 255, 255, 70 ), 0.0f, 0, 1.0f );
+		for ( int i = 0; i < count; i++ )
+			dl->AddText( ImVec2( panel_a.x + pad, panel_a.y + pad + static_cast< float >( i ) * lh ), c_white_text, lines[ i ] );
+		dl->PopClipRect( );
+	}
+
+	static void draw_reconnect_overlay( ImDrawList* dl, ImVec2 video_a, ImVec2 video_b, float lh )
+	{
+		const char* title = "Reconnecting...";
+		const std::string error = media_player.error( );
+		const float max_w = std::max( 60.0f, ( video_b.x - video_a.x ) - 24.0f );
+		const float title_w = ImGui::CalcTextSize( title ).x;
+		const float error_w = error.empty( ) ? 0.0f : ImGui::CalcTextSize( error.c_str( ) ).x;
+		const float box_w = std::min( max_w, std::max( title_w, std::min( error_w, max_w - 16.0f ) ) + 24.0f );
+		const float box_h = ( error.empty( ) ? lh : lh * 2.0f ) + 12.0f;
+		const float cx = ( video_a.x + video_b.x ) * 0.5f;
+		const ImVec2 box_a( std::floor( cx - box_w * 0.5f ), video_b.y - box_h - 10.0f );
+		const ImVec2 box_b( box_a.x + box_w, box_a.y + box_h );
+		dl->AddRectFilled( box_a, box_b, ImColor( 0, 0, 0, 190 ) );
+		dl->AddRect( box_a, box_b, ImColor( 255, 255, 255, 70 ), 0.0f, 0, 1.0f );
+		add_centered_text( dl, cx, box_a.y + 6.0f + lh * 0.5f, c_white_text, title, box_w - 12.0f );
+		if ( !error.empty( ) )
+			add_centered_text( dl, cx, box_a.y + 6.0f + lh * 1.5f, ImColor( 170, 170, 170, 255 ), error.c_str( ), box_w - 12.0f );
 	}
 
 	static void draw_video_content( ImDrawList* dl, const player_state_t& st, ImVec2 video_a, ImVec2 video_b, float badge_inset, float lh, bool show_badge )
@@ -304,9 +493,20 @@ namespace jaketv::menu::player
 
 		if ( view != nullptr && width > 0 && height > 0 && engine_state != e_playback_state::playback_state_error )
 		{
-			draw_video_image( dl, view, width, height, video_a, video_b );
-			if ( show_badge )
-				draw_badge( dl, video_a, video_b, engine_state == e_playback_state::playback_state_paused, badge_inset, lh );
+			draw_video_image( dl, view, width, height, video_a, video_b, st.m_aspect );
+			if ( engine_state == e_playback_state::playback_state_reconnecting )
+			{
+				draw_reconnect_overlay( dl, video_a, video_b, lh );
+			}
+			else
+			{
+				if ( show_badge && ( engine_state == e_playback_state::playback_state_playing || engine_state == e_playback_state::playback_state_paused ) )
+					draw_badge( dl, video_a, video_b, engine_state == e_playback_state::playback_state_paused, badge_inset, lh );
+				if ( engine_state == e_playback_state::playback_state_playing || engine_state == e_playback_state::playback_state_paused )
+					draw_subtitle_text( dl, media_player.subtitle_text( ), video_a, video_b, lh );
+			}
+			if ( st.m_show_stats )
+				draw_stats_overlay( dl, video_a, video_b, lh );
 			return;
 		}
 
@@ -315,6 +515,8 @@ namespace jaketv::menu::player
 			add_centered_text( dl, cx, cy - lh * 0.7f, c_white_text, st.m_name.c_str( ), inner_w );
 			const std::string error = media_player.error( );
 			add_centered_text( dl, cx, cy + lh * 0.7f, muted_text, error.empty( ) ? "Playback failed" : error.c_str( ), inner_w );
+			if ( st.m_show_stats )
+				draw_stats_overlay( dl, video_a, video_b, lh );
 			return;
 		}
 
@@ -322,6 +524,15 @@ namespace jaketv::menu::player
 		{
 			add_centered_text( dl, cx, cy - lh * 0.7f, c_white_text, "Stopped", inner_w );
 			add_centered_text( dl, cx, cy + lh * 0.7f, muted_text, "Select a channel to start", inner_w );
+			return;
+		}
+
+		if ( engine_state == e_playback_state::playback_state_reconnecting )
+		{
+			add_centered_text( dl, cx, cy - lh * 0.7f, c_white_text, st.m_name.c_str( ), inner_w );
+			add_centered_text( dl, cx, cy + lh * 0.7f, muted_text, "Reconnecting...", inner_w );
+			if ( st.m_show_stats )
+				draw_stats_overlay( dl, video_a, video_b, lh );
 			return;
 		}
 
@@ -334,9 +545,11 @@ namespace jaketv::menu::player
 		add_centered_text( dl, cx, cy + lh * 0.7f, muted_text, status, inner_w );
 		if ( show_badge && ( engine_state == e_playback_state::playback_state_playing || engine_state == e_playback_state::playback_state_paused ) )
 			draw_badge( dl, video_a, video_b, engine_state == e_playback_state::playback_state_paused, badge_inset, lh );
+		if ( st.m_show_stats )
+			draw_stats_overlay( dl, video_a, video_b, lh );
 	}
 
-	static void draw_volume_slider( ImDrawList* dl, ImGuiIO& io, player_state_t& st, const char* id, float track_x, float track_w, float btn_y, float btn_h )
+	static bool draw_volume_slider( ImDrawList* dl, ImGuiIO& io, player_state_t& st, const char* id, float track_x, float track_w, float btn_y, float btn_h )
 	{
 		ImGui::PushID( id );
 		ImGui::SetCursorScreenPos( ImVec2( track_x, btn_y ) );
@@ -344,10 +557,18 @@ namespace jaketv::menu::player
 		const bool active = ImGui::IsItemActive( );
 		ImGui::PopID( );
 
+		bool changed = false;
 		const float grab_w = 10.0f;
 		const float usable = track_w - grab_w;
 		if ( active && usable > 0.0f )
-			st.m_volume = std::clamp( ( io.MousePos.x - track_x - grab_w * 0.5f ) / usable, 0.0f, 1.0f );
+		{
+			const float volume = std::clamp( ( io.MousePos.x - track_x - grab_w * 0.5f ) / usable, 0.0f, 1.0f );
+			if ( volume != st.m_volume )
+			{
+				st.m_volume = volume;
+				changed = true;
+			}
+		}
 
 		const float mid_y = btn_y + btn_h * 0.5f;
 		const ImVec2 ta( track_x, std::floor( mid_y - 3.0f ) );
@@ -364,6 +585,151 @@ namespace jaketv::menu::player
 		const ImVec2 gb( grab_x + grab_w, ga.y + 16.0f );
 		dl->AddRectFilled( ga, gb, c_face );
 		draw_raised( dl, ga, gb );
+		return changed;
+	}
+
+	static void open_options_popup( player_state_t& st, ImVec2 anchor )
+	{
+		st.m_options_anchor = anchor;
+		ImGui::OpenPopup( "##player_options" );
+	}
+
+	static bool option_row( ImDrawList* dl, const char* id, const char* label, bool selected, float width, float lh )
+	{
+		const float row_h = lh + 4.0f;
+		const ImVec2 pos = ImGui::GetCursorScreenPos( );
+		ImGui::PushID( id );
+		const bool hit = ImGui::InvisibleButton( "##row", ImVec2( width, row_h ) );
+		const bool hovered = ImGui::IsItemHovered( );
+		ImGui::PopID( );
+
+		dl->AddRectFilled( pos, ImVec2( pos.x + width, pos.y + row_h ), hovered ? c_select : c_face );
+		if ( selected && !hovered )
+		{
+			const float mid_y = pos.y + row_h * 0.5f;
+			dl->AddLine( ImVec2( pos.x + 4.0f, mid_y ), ImVec2( pos.x + 7.0f, mid_y + 3.0f ), c_text, 1.4f );
+			dl->AddLine( ImVec2( pos.x + 7.0f, mid_y + 3.0f ), ImVec2( pos.x + 12.0f, mid_y - 3.0f ), c_text, 1.4f );
+		}
+		add_clipped_text( dl, ImVec2( pos.x + 16.0f, std::floor( pos.y + ( row_h - lh ) * 0.5f ) ), hovered ? c_select_text : c_text, label, width - 20.0f );
+		return hit;
+	}
+
+	static void option_header( ImDrawList* dl, const char* text, float width, float lh )
+	{
+		const float row_h = lh + 4.0f;
+		const ImVec2 pos = ImGui::GetCursorScreenPos( );
+		dl->AddText( ImVec2( pos.x + 6.0f, std::floor( pos.y + ( row_h - lh ) * 0.5f ) ), c_disabled, text );
+		ImGui::Dummy( ImVec2( width, row_h ) );
+	}
+
+	static void option_separator( ImDrawList* dl, float width )
+	{
+		const ImVec2 pos = ImGui::GetCursorScreenPos( );
+		dl->AddLine( ImVec2( pos.x + 4.0f, pos.y + 3.0f ), ImVec2( pos.x + width - 4.0f, pos.y + 3.0f ), c_shadow, 1.0f );
+		ImGui::Dummy( ImVec2( width, 7.0f ) );
+	}
+
+	static void render_options_popup( player_state_t& st, float lh )
+	{
+		const std::vector< media_track_t > audio = media_player.audio_tracks( );
+		const std::vector< media_track_t > subtitles = media_player.subtitle_tracks( );
+		const int active_audio = media_player.current_audio_track( );
+		const int active_subtitle = media_player.current_subtitle_track( );
+		const float menu_w = 280.0f;
+		const float content_w = menu_w - 8.0f;
+		const float row_h = lh + 4.0f;
+		const int rows = 12 + std::max< int >( 1, static_cast< int >( audio.size( ) ) ) + std::max< int >( 1, static_cast< int >( subtitles.size( ) ) );
+		const float est_h = static_cast< float >( rows ) * row_h + 18.0f;
+		const ImGuiIO& io = ImGui::GetIO( );
+		const float x = std::clamp( st.m_options_anchor.x, 4.0f, std::max( 4.0f, io.DisplaySize.x - menu_w - 4.0f ) );
+		float y = st.m_options_anchor.y + 24.0f;
+		if ( y + est_h > io.DisplaySize.y - 4.0f )
+			y = std::max( 4.0f, st.m_options_anchor.y - est_h - 4.0f );
+
+		ImGui::SetNextWindowPos( ImVec2( x, y ), ImGuiCond_Always );
+		ImGui::SetNextWindowSize( ImVec2( menu_w, 0.0f ) );
+		ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( 4.0f, 4.0f ) );
+		ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 0.0f, 0.0f ) );
+		ImGui::PushStyleColor( ImGuiCol_PopupBg, c_face.Value );
+		if ( ImGui::BeginPopup( "##player_options" ) )
+		{
+			ImDrawList* pdl = ImGui::GetWindowDrawList( );
+			const ImVec2 pp = ImGui::GetWindowPos( );
+			const ImVec2 ps = ImGui::GetWindowSize( );
+			pdl->AddRect( pp, ImVec2( pp.x + ps.x, pp.y + ps.y ), c_black, 0.0f, 0, 1.0f );
+
+			bool close_popup = false;
+			option_header( pdl, "Aspect ratio", content_w, lh );
+			const e_aspect_mode aspect_modes[] = { e_aspect_mode::aspect_fit, e_aspect_mode::aspect_fill, e_aspect_mode::aspect_stretch, e_aspect_mode::aspect_4_3, e_aspect_mode::aspect_16_9 };
+			const char* aspect_ids[] = { "aspect_fit", "aspect_fill", "aspect_stretch", "aspect_4_3", "aspect_16_9" };
+			for ( int i = 0; i < 5; i++ )
+			{
+				if ( option_row( pdl, aspect_ids[ i ], aspect_label( aspect_modes[ i ] ), st.m_aspect == aspect_modes[ i ], content_w, lh ) )
+				{
+					st.m_aspect = aspect_modes[ i ];
+					close_popup = true;
+				}
+			}
+
+			option_separator( pdl, content_w );
+			option_header( pdl, "Audio track", content_w, lh );
+			if ( audio.empty( ) )
+			{
+				option_header( pdl, "No audio tracks", content_w, lh );
+			}
+			else
+			{
+				for ( const media_track_t& track : audio )
+				{
+					char id_buf[ 32 ]{ };
+					std::snprintf( id_buf, sizeof( id_buf ), "audio_%d", track.m_stream_index );
+					if ( option_row( pdl, id_buf, track.m_label.c_str( ), track.m_stream_index == active_audio, content_w, lh ) )
+					{
+						media_player.select_audio_track( track.m_stream_index );
+						close_popup = true;
+					}
+				}
+			}
+
+			option_separator( pdl, content_w );
+			option_header( pdl, "Subtitles", content_w, lh );
+			if ( option_row( pdl, "sub_off", "Off", active_subtitle < 0, content_w, lh ) )
+			{
+				media_player.select_subtitle_track( -1 );
+				close_popup = true;
+			}
+			if ( subtitles.empty( ) )
+			{
+				option_header( pdl, "No subtitle tracks", content_w, lh );
+			}
+			else
+			{
+				for ( const media_track_t& track : subtitles )
+				{
+					char id_buf[ 32 ]{ };
+					std::snprintf( id_buf, sizeof( id_buf ), "sub_%d", track.m_stream_index );
+					if ( option_row( pdl, id_buf, track.m_label.c_str( ), track.m_stream_index == active_subtitle, content_w, lh ) )
+					{
+						media_player.select_subtitle_track( track.m_stream_index );
+						close_popup = true;
+					}
+				}
+			}
+
+			option_separator( pdl, content_w );
+			if ( option_row( pdl, "diag_toggle", st.m_show_stats ? "Diagnostics: On" : "Diagnostics: Off", st.m_show_stats, content_w, lh ) )
+			{
+				st.m_show_stats = !st.m_show_stats;
+				close_popup = true;
+			}
+
+			if ( close_popup )
+				ImGui::CloseCurrentPopup( );
+
+			ImGui::EndPopup( );
+		}
+		ImGui::PopStyleColor( );
+		ImGui::PopStyleVar( 2 );
 	}
 
 	void open( const xtream::live_stream_t& stream )
@@ -373,8 +739,11 @@ namespace jaketv::menu::player
 		{
 			if ( st.m_state == e_state::state_stopped || media_player.state( ) == e_playback_state::playback_state_error || media_player.state( ) == e_playback_state::playback_state_idle )
 			{
+				if ( xtream_service.login_state( ) == e_login_state::login_state_logged_in )
+					live_state_store.set_channel( xtream_service.account( ), stream.m_stream_id, true );
 				media_player.set_volume( st.m_volume );
 				media_player.set_muted( st.m_muted );
+				media_player.set_hardware_decoding( settings.m_hardware_decoding );
 				media_player.open( live_stream_url( stream.m_stream_id ) );
 				st.m_state = e_state::state_playing;
 				st.m_behind_live = false;
@@ -387,19 +756,51 @@ namespace jaketv::menu::player
 		st.m_name = stream.m_name;
 		st.m_state = e_state::state_playing;
 		st.m_behind_live = false;
+		if ( xtream_service.login_state( ) == e_login_state::login_state_logged_in )
+			live_state_store.set_channel( xtream_service.account( ), stream.m_stream_id, true );
+
+		const e_view_mode saved_mode = static_cast< e_view_mode >( std::clamp( settings.m_player_mode, 0, 2 ) );
+		if ( st.m_mode != saved_mode )
+		{
+			if ( st.m_mode == e_view_mode::view_fullscreen )
+				window.set_fullscreen( false );
+			st.m_mode = saved_mode;
+			if ( st.m_mode == e_view_mode::view_fullscreen )
+			{
+				st.m_fullscreen_return = e_view_mode::view_mini;
+				window.set_fullscreen( true );
+			}
+		}
+
 		media_player.set_volume( st.m_volume );
 		media_player.set_muted( st.m_muted );
+		media_player.set_hardware_decoding( settings.m_hardware_decoding );
 		media_player.open( live_stream_url( stream.m_stream_id ) );
+	}
+
+	void init( )
+	{
+		player_state_t& st = state( );
+		st.m_volume = std::clamp( settings.m_volume, 0.0f, 1.0f );
+		st.m_muted = settings.m_muted;
+		media_player.set_volume( st.m_volume );
+		media_player.set_muted( st.m_muted );
 	}
 
 	void reset( )
 	{
 		player_state_t& st = state( );
+		const float volume = st.m_volume;
+		const bool muted = st.m_muted;
 		if ( st.m_mode == e_view_mode::view_fullscreen )
 			window.set_fullscreen( false );
 
 		media_player.stop( );
 		st = player_state_t{ };
+		st.m_volume = volume;
+		st.m_muted = muted;
+		media_player.set_volume( st.m_volume );
+		media_player.set_muted( st.m_muted );
 	}
 
 	bool is_open( )
@@ -465,11 +866,15 @@ namespace jaketv::menu::player
 		{
 			window.set_fullscreen( false );
 			st.m_mode = st.m_fullscreen_return;
+			settings.m_player_mode = static_cast< int >( st.m_mode );
+			save_settings( );
 			return;
 		}
 
 		st.m_fullscreen_return = st.m_mode;
 		st.m_mode = e_view_mode::view_fullscreen;
+		settings.m_player_mode = static_cast< int >( st.m_mode );
+		save_settings( );
 		window.set_fullscreen( true );
 	}
 
@@ -483,10 +888,14 @@ namespace jaketv::menu::player
 		{
 			window.set_fullscreen( false );
 			st.m_mode = e_view_mode::view_fill;
+			settings.m_player_mode = static_cast< int >( st.m_mode );
+			save_settings( );
 			return;
 		}
 
 		st.m_mode = st.m_mode == e_view_mode::view_fill ? e_view_mode::view_mini : e_view_mode::view_fill;
+		settings.m_player_mode = static_cast< int >( st.m_mode );
+		save_settings( );
 	}
 
 	bool overlay_rect( ImVec2 area_min, ImVec2 area_max, ImVec2& rect_min, ImVec2& rect_max )
@@ -513,6 +922,8 @@ namespace jaketv::menu::player
 		ImDrawList* dl = ImGui::GetWindowDrawList( );
 		ImGuiIO& io = ImGui::GetIO( );
 		const float lh = ImGui::GetTextLineHeight( );
+		if ( !io.WantTextInput && ImGui::IsKeyPressed( ImGuiKey_I ) )
+			st.m_show_stats = !st.m_show_stats;
 
 		dl->AddRectFilled( a, b, c_face );
 		draw_raised( dl, a, b );
@@ -529,6 +940,8 @@ namespace jaketv::menu::player
 		const ImVec2 full_a( full_b.x - title_btn_w, full_b.y - title_btn_h );
 		const ImVec2 fill_b( full_a.x - 2.0f, full_a.y + title_btn_h );
 		const ImVec2 fill_a( fill_b.x - title_btn_w, fill_b.y - title_btn_h );
+		const ImVec2 options_b( fill_a.x - 2.0f, fill_a.y + title_btn_h );
+		const ImVec2 options_a( options_b.x - title_btn_w, options_b.y - title_btn_h );
 
 		char title_buf[ 160 ]{ };
 		if ( !st.m_name.empty( ) )
@@ -536,10 +949,13 @@ namespace jaketv::menu::player
 		else
 			std::snprintf( title_buf, sizeof( title_buf ), "Player" );
 
-		add_clipped_text( dl, ImVec2( tba.x + 4.0f, std::floor( tba.y + ( title_h - lh ) * 0.5f ) ), c_white_text, title_buf, fill_a.x - ( tba.x + 4.0f ) - 4.0f );
+		add_clipped_text( dl, ImVec2( tba.x + 4.0f, std::floor( tba.y + ( title_h - lh ) * 0.5f ) ), c_white_text, title_buf, options_a.x - ( tba.x + 4.0f ) - 4.0f );
+		const bool options_clicked = title_button( dl, "player_options", options_a, options_b, e_title_icon::title_icon_options );
 		const bool fill_clicked = title_button( dl, "player_fill", fill_a, fill_b, e_title_icon::title_icon_fill );
 		const bool full_clicked = title_button( dl, "player_fullscreen", full_a, full_b, e_title_icon::title_icon_fullscreen );
 		const bool close_clicked = title_button( dl, "player_close", close_a, close_b, e_title_icon::title_icon_close );
+		if ( options_clicked )
+			open_options_popup( st, options_a );
 
 		const float video_h = ( b.y - a.y ) - chrome_h;
 		const ImVec2 video_a( a.x + frame, tbb.y + row_gap );
@@ -598,7 +1014,11 @@ namespace jaketv::menu::player
 		if ( track_w >= 24.0f )
 		{
 			dl->AddText( ImVec2( x, std::floor( ca.y + ( ( cb.y - ca.y ) - lh ) * 0.5f ) ), c_text, vol_label );
-			draw_volume_slider( dl, io, st, "player_volume", track_x, track_w, btn_y, btn_h );
+			if ( draw_volume_slider( dl, io, st, "player_volume", track_x, track_w, btn_y, btn_h ) )
+			{
+				settings.m_volume = st.m_volume;
+				save_settings( );
+			}
 			media_player.set_volume( st.m_volume );
 		}
 
@@ -615,6 +1035,8 @@ namespace jaketv::menu::player
 		if ( close_clicked )
 		{
 			media_player.stop( );
+			if ( xtream_service.login_state( ) == e_login_state::login_state_logged_in && st.m_stream_id > 0 )
+				live_state_store.set_channel( xtream_service.account( ), st.m_stream_id, false );
 			st.m_open = false;
 		}
 		else if ( fill_requested )
@@ -625,6 +1047,8 @@ namespace jaketv::menu::player
 		{
 			toggle_fullscreen( );
 		}
+
+		render_options_popup( st, lh );
 	}
 
 	static void render_surface( player_state_t& st, ImVec2 area_a, ImVec2 area_b, bool fullscreen )
@@ -633,6 +1057,8 @@ namespace jaketv::menu::player
 		ImDrawList* dl = ImGui::GetWindowDrawList( );
 		ImGuiIO& io = ImGui::GetIO( );
 		const float lh = ImGui::GetTextLineHeight( );
+		if ( !io.WantTextInput && ImGui::IsKeyPressed( ImGuiKey_I ) )
+			st.m_show_stats = !st.m_show_stats;
 		const float area_w = area_b.x - area_a.x;
 		dl->AddRectFilled( area_a, area_b, ImColor( 0, 0, 0, 255 ) );
 
@@ -679,10 +1105,12 @@ namespace jaketv::menu::player
 			const char* exit_label = fullscreen ? "Exit Fullscreen" : "Exit Fill";
 			const char* fs_label = "Fullscreen";
 			const char* live_label = "Go Live";
+			const char* options_label = "Options";
 			const float play_w = std::max( 40.0f, std::ceil( ImGui::CalcTextSize( p_label ).x ) + 14.0f );
 			const float stop_w = std::max( 40.0f, std::ceil( ImGui::CalcTextSize( "Stop" ).x ) + 14.0f );
 			const float mute_w = std::max( 40.0f, std::ceil( ImGui::CalcTextSize( m_label ).x ) + 14.0f );
 			const float live_w = std::max( 50.0f, std::ceil( ImGui::CalcTextSize( live_label ).x ) + 14.0f );
+			const float options_w = std::max( 60.0f, std::ceil( ImGui::CalcTextSize( options_label ).x ) + 14.0f );
 			const float exit_w = std::max( 80.0f, std::ceil( ImGui::CalcTextSize( exit_label ).x ) + 14.0f );
 			const float fs_w = std::max( 80.0f, std::ceil( ImGui::CalcTextSize( fs_label ).x ) + 14.0f );
 			const bool show_live = go_live_visible( st );
@@ -708,6 +1136,11 @@ namespace jaketv::menu::player
 			const bool mute_clicked = button( m_label, ImVec2( mute_w, btn_h ) );
 			x += mute_w + btn_gap;
 
+			const ImVec2 options_a( x, btn_y );
+			ImGui::SetCursorScreenPos( options_a );
+			const bool options_clicked = button( options_label, ImVec2( options_w, btn_h ) );
+			x += options_w + btn_gap;
+
 			const float exit_x = bar_b.x - pad - exit_w;
 			ImGui::SetCursorScreenPos( ImVec2( exit_x, btn_y ) );
 			const bool exit_clicked = button( exit_label, ImVec2( exit_w, btn_h ) );
@@ -721,6 +1154,8 @@ namespace jaketv::menu::player
 			}
 
 			apply_control_actions( st, play_clicked, stop_clicked, live_clicked, mute_clicked );
+			if ( options_clicked )
+				open_options_popup( st, options_a );
 
 			if ( exit_clicked )
 				exit_requested = true;
@@ -741,7 +1176,11 @@ namespace jaketv::menu::player
 			if ( track_w >= 24.0f )
 			{
 				dl->AddText( ImVec2( x, vol_y ), c_text, vol_label );
-				draw_volume_slider( dl, io, st, fullscreen ? "fullscreen_volume" : "fill_volume", track_x, track_w, btn_y, btn_h );
+				if ( draw_volume_slider( dl, io, st, fullscreen ? "fullscreen_volume" : "fill_volume", track_x, track_w, btn_y, btn_h ) )
+				{
+					settings.m_volume = st.m_volume;
+					save_settings( );
+				}
 				media_player.set_volume( st.m_volume );
 			}
 		}
@@ -749,6 +1188,8 @@ namespace jaketv::menu::player
 		{
 			ImGui::SetMouseCursor( ImGuiMouseCursor_None );
 		}
+
+		render_options_popup( st, lh );
 
 		if ( exit_requested )
 		{

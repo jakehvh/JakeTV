@@ -1,8 +1,8 @@
 #include "app_icon.hpp"
 
-#include "../app_resource.hpp"
-#include "../utils/dependencies/d3d11-window/d3d11-window.hpp"
-#include "../utils/dependencies/image/image.hpp"
+#include "../../app_resource.hpp"
+#include "../../utils/dependencies/d3d11-window/d3d11-window.hpp"
+#include "../../utils/dependencies/image/image.hpp"
 
 #include <windows.h>
 

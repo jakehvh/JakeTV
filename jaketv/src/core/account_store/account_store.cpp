@@ -1,7 +1,7 @@
 #include "account_store.hpp"
 
-#include "../utils/dependencies/config/config.hpp"
-#include "../utils/dependencies/json/json.hpp"
+#include "../../utils/dependencies/config/config.hpp"
+#include "../../utils/dependencies/json/json.hpp"
 
 #include <cstddef>
 #include <fstream>

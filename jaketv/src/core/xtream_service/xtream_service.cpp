@@ -1,10 +1,12 @@
 #include "xtream_service.hpp"
 
-#include "account_store.hpp"
-#include "../worker/worker.hpp"
-#include "../utils/dependencies/config/config.hpp"
+#include "../account_store/account_store.hpp"
+#include "../../worker/worker.hpp"
+#include "../../utils/dependencies/config/config.hpp"
 
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace jaketv
@@ -77,12 +79,9 @@ namespace jaketv
 
 			if ( !ok )
 			{
-				const std::vector< xtream::category_t > categories{ };
-				const std::vector< xtream::live_stream_t > streams{ };
-
-				worker.post( [ this, info, server, account, categories, streams, error, generation ]
+				worker.post( [ this, info, server, account, error, generation ]
 				{
-					this->on_login( false, info, server, account, categories, streams, error, generation );
+					this->on_login( false, info, server, account, std::vector< xtream::category_t >{ }, std::vector< xtream::live_stream_t >{ }, error, generation );
 				} );
 
 				return;
@@ -95,20 +94,26 @@ namespace jaketv
 
 			std::vector< xtream::category_t > categories{ };
 			std::vector< xtream::live_stream_t > streams{ };
+			std::string categories_error{ };
+			std::thread categories_thread( [ account, &categories, &categories_error ]
+			{
+				xtream::c_client category_client( account );
+				category_client.get_live_categories( categories, categories_error );
+			} );
+
 			std::string load_error{ };
 			const bool streams_ok = client.get_live_streams( streams, load_error, "", [ transfer ]( std::uint64_t downloaded, std::uint64_t total )
 			{
 				transfer->m_downloaded.store( downloaded, std::memory_order_relaxed );
 				transfer->m_total.store( total, std::memory_order_relaxed );
 			} );
-			if ( streams_ok )
-				client.get_live_categories( categories, load_error );
+			categories_thread.join( );
 
 			const std::string result_error = streams_ok ? std::string( ) : load_error;
 
-			worker.post( [ this, streams_ok, info, server, account, categories, streams, result_error, generation ]
+			worker.post( [ this, streams_ok, info, server, account, categories = std::move( categories ), streams = std::move( streams ), result_error, generation ]( ) mutable
 			{
-				this->on_login( streams_ok, info, server, account, categories, streams, result_error, generation );
+				this->on_login( streams_ok, info, server, account, std::move( categories ), std::move( streams ), result_error, generation );
 			} );
 		} );
 	}
@@ -194,7 +199,7 @@ namespace jaketv
 		this->m_progress = progress;
 	}
 
-	void c_xtream_service::on_login( bool ok, const xtream::user_info_t& info, const xtream::server_info_t& server, const xtream::account_t& account, const std::vector< xtream::category_t >& categories, const std::vector< xtream::live_stream_t >& streams, const std::string& error, int generation )
+	void c_xtream_service::on_login( bool ok, const xtream::user_info_t& info, const xtream::server_info_t& server, const xtream::account_t& account, std::vector< xtream::category_t > categories, std::vector< xtream::live_stream_t > streams, const std::string& error, int generation )
 	{
 		if ( generation != this->m_generation )
 			return;
@@ -210,8 +215,8 @@ namespace jaketv
 			return;
 		}
 
-		this->m_live_categories = categories;
-		this->m_live_streams = streams;
+		this->m_live_categories = std::move( categories );
+		this->m_live_streams = std::move( streams );
 		this->m_login_state = e_login_state::login_state_logged_in;
 		this->m_account = account;
 		this->m_error.clear( );

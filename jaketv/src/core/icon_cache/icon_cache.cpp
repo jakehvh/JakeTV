@@ -1,9 +1,9 @@
 #include "icon_cache.hpp"
 
-#include "../worker/worker.hpp"
-#include "../utils/dependencies/d3d11-window/d3d11-window.hpp"
-#include "../utils/dependencies/http/http.hpp"
-#include "../utils/dependencies/image/image.hpp"
+#include "../../worker/worker.hpp"
+#include "../../utils/dependencies/d3d11-window/d3d11-window.hpp"
+#include "../../utils/dependencies/http/http.hpp"
+#include "../../utils/dependencies/image/image.hpp"
 
 #include <cstdint>
 #include <string>

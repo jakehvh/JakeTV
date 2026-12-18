@@ -1,5 +1,5 @@
 #include "win95.hpp"
-#include "../../core/app_icon.hpp"
+#include "../../core/app_icon/app_icon.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -232,13 +232,13 @@ namespace jaketv::menu::win95
 		ImGui::Dummy( ImVec2( 0.0f, row_h ) );
 	}
 
-	bool checkbox( const char* label, bool* v )
+	bool checkbox( const char* label, bool* v, float width )
 	{
 		ImVec2 pos = ImGui::GetCursorScreenPos( );
 		float box = 13.0f;
 		float lh = ImGui::GetTextLineHeight( );
 		float h = ( box > lh ? box : lh ) + 4.0f;
-		float w = ImGui::GetContentRegionAvail( ).x;
+		float w = width > 0.0f ? width : ImGui::GetContentRegionAvail( ).x;
 
 		ImGui::PushID( label );
 		ImGui::SetNextItemAllowOverlap( );
@@ -535,7 +535,7 @@ namespace jaketv::menu::win95
 		return changed;
 	}
 
-	bool color_edit( const char* label, float col[ 4 ], bool alt_color, bool inline_layout )
+	bool color_edit( const char* label, float col[ 4 ], bool alt_color, bool inline_layout, bool show_alpha )
 	{
 		static float s_clipboard[ 4 ] = { 0.0f, 0.0f, 0.0f, 1.0f };
 		static bool s_clipboard_valid = false;
@@ -599,15 +599,25 @@ namespace jaketv::menu::win95
 			ImVec2 hi_b( hue_b.x - 2.0f, hue_b.y - 2.0f );
 			float hi_h = hi_b.y - hi_a.y;
 
-			ImGui::SetCursorScreenPos( ImVec2( sq_a.x, sq_b.y + gap ) );
-			ImVec2 alp_a = ImGui::GetCursorScreenPos( );
-			ImGui::InvisibleButton( "##alpha_bar", ImVec2( sq_w, bar_w ) );
-			bool alp_active = ImGui::IsItemActive( );
-			ImVec2 alp_b( alp_a.x + sq_w, alp_a.y + bar_w );
-			ImVec2 ai_a( alp_a.x + 2.0f, alp_a.y + 2.0f );
-			ImVec2 ai_b( alp_b.x - 2.0f, alp_b.y - 2.0f );
-			float ai_w = ai_b.x - ai_a.x;
-			float ai_h = ai_b.y - ai_a.y;
+			ImVec2 alp_a{ };
+			ImVec2 alp_b{ };
+			ImVec2 ai_a{ };
+			ImVec2 ai_b{ };
+			float ai_w = 0.0f;
+			float ai_h = 0.0f;
+			bool alp_active = false;
+			if ( show_alpha )
+			{
+				ImGui::SetCursorScreenPos( ImVec2( sq_a.x, sq_b.y + gap ) );
+				alp_a = ImGui::GetCursorScreenPos( );
+				ImGui::InvisibleButton( "##alpha_bar", ImVec2( sq_w, bar_w ) );
+				alp_active = ImGui::IsItemActive( );
+				alp_b = ImVec2( alp_a.x + sq_w, alp_a.y + bar_w );
+				ai_a = ImVec2( alp_a.x + 2.0f, alp_a.y + 2.0f );
+				ai_b = ImVec2( alp_b.x - 2.0f, alp_b.y - 2.0f );
+				ai_w = ai_b.x - ai_a.x;
+				ai_h = ai_b.y - ai_a.y;
+			}
 
 			static float s_h = 0.0f, s_s = 0.0f, s_v = 0.0f;
 			static float s_prev_r = -1.0f, s_prev_g = -1.0f, s_prev_b = -1.0f;
@@ -695,30 +705,33 @@ namespace jaketv::menu::win95
 			pdl->AddLine( ImVec2( hue_a.x - 2.0f, hy ), ImVec2( hue_b.x + 1.0f, hy ), ImColor( 0, 0, 0 ), 1.0f );
 			pdl->AddLine( ImVec2( hue_a.x - 2.0f, hy + 1.0f ), ImVec2( hue_b.x + 1.0f, hy + 1.0f ), ImColor( 255, 255, 255 ), 1.0f );
 
-			int cbs = 4;
-			for ( int yy = 0; yy < static_cast< int >( ai_h ); yy += cbs )
+			if ( show_alpha )
 			{
-				for ( int xx = 0; xx < static_cast< int >( ai_w ); xx += cbs )
+				int cbs = 4;
+				for ( int yy = 0; yy < static_cast< int >( ai_h ); yy += cbs )
 				{
-					bool dark = ( ( xx / cbs ) + ( yy / cbs ) ) & 1;
-					ImColor cbg = dark ? ImColor( 102, 102, 102 ) : ImColor( 204, 204, 204 );
-					float rx = ai_a.x + static_cast< float >( xx + cbs );
-					if ( rx > ai_b.x )
-						rx = ai_b.x;
-					float ry = ai_a.y + static_cast< float >( yy + cbs );
-					if ( ry > ai_b.y )
-						ry = ai_b.y;
-					pdl->AddRectFilled( ImVec2( ai_a.x + static_cast< float >( xx ), ai_a.y + static_cast< float >( yy ) ), ImVec2( rx, ry ), cbg );
+					for ( int xx = 0; xx < static_cast< int >( ai_w ); xx += cbs )
+					{
+						bool dark = ( ( xx / cbs ) + ( yy / cbs ) ) & 1;
+						ImColor cbg = dark ? ImColor( 102, 102, 102 ) : ImColor( 204, 204, 204 );
+						float rx = ai_a.x + static_cast< float >( xx + cbs );
+						if ( rx > ai_b.x )
+							rx = ai_b.x;
+						float ry = ai_a.y + static_cast< float >( yy + cbs );
+						if ( ry > ai_b.y )
+							ry = ai_b.y;
+						pdl->AddRectFilled( ImVec2( ai_a.x + static_cast< float >( xx ), ai_a.y + static_cast< float >( yy ) ), ImVec2( rx, ry ), cbg );
+					}
 				}
-			}
-			ImColor co_opaque( col[ 0 ], col[ 1 ], col[ 2 ] );
-			ImColor co_clear( col[ 0 ], col[ 1 ], col[ 2 ], 0.0f );
-			pdl->AddRectFilledMultiColor( ai_a, ai_b, co_clear, co_opaque, co_opaque, co_clear );
-			draw_sunken( pdl, alp_a, alp_b );
+				ImColor co_opaque( col[ 0 ], col[ 1 ], col[ 2 ] );
+				ImColor co_clear( col[ 0 ], col[ 1 ], col[ 2 ], 0.0f );
+				pdl->AddRectFilledMultiColor( ai_a, ai_b, co_clear, co_opaque, co_opaque, co_clear );
+				draw_sunken( pdl, alp_a, alp_b );
 
-			float ax = ai_a.x + col[ 3 ] * ai_w;
-			pdl->AddLine( ImVec2( ax, alp_a.y - 2.0f ), ImVec2( ax, alp_b.y + 1.0f ), ImColor( 0, 0, 0 ), 1.0f );
-			pdl->AddLine( ImVec2( ax + 1.0f, alp_a.y - 2.0f ), ImVec2( ax + 1.0f, alp_b.y + 1.0f ), ImColor( 255, 255, 255 ), 1.0f );
+				float ax = ai_a.x + col[ 3 ] * ai_w;
+				pdl->AddLine( ImVec2( ax, alp_a.y - 2.0f ), ImVec2( ax, alp_b.y + 1.0f ), ImColor( 0, 0, 0 ), 1.0f );
+				pdl->AddLine( ImVec2( ax + 1.0f, alp_a.y - 2.0f ), ImVec2( ax + 1.0f, alp_b.y + 1.0f ), ImColor( 255, 255, 255 ), 1.0f );
+			}
 
 			ImVec2 pp = ImGui::GetWindowPos( );
 			ImVec2 ps = ImGui::GetWindowSize( );

@@ -5,6 +5,7 @@
 
 namespace jaketv::menu::player
 {
+	void init( );
 	void open( const xtream::live_stream_t& stream );
 	void reset( );
 	bool is_open( );

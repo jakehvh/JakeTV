@@ -3,10 +3,12 @@
 #include "../utils/utils.hpp"
 
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace jaketv
 {
@@ -19,7 +21,7 @@ namespace jaketv
 		c_worker( const c_worker& ) = delete;
 		c_worker& operator=( const c_worker& ) = delete;
 
-		void start( );
+		void start( std::size_t thread_count = 1 );
 		void stop( );
 		bool running( ) const;
 
@@ -32,7 +34,7 @@ namespace jaketv
 		void run( );
 
 	private:
-		std::thread m_thread;
+		std::vector< std::thread > m_threads;
 		mutable std::mutex m_mutex;
 		std::condition_variable m_condition;
 		std::deque< std::function< void( ) > > m_tasks;
@@ -42,4 +44,5 @@ namespace jaketv
 	};
 
 	inline c_worker worker;
+	inline c_worker epg_worker;
 }

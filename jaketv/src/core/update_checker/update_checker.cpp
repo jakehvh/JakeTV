@@ -4,10 +4,10 @@
 
 #include "update_checker.hpp"
 
-#include "../version.hpp"
-#include "../worker/worker.hpp"
-#include "../utils/dependencies/http/http.hpp"
-#include "../utils/dependencies/json/json.hpp"
+#include "../../version.hpp"
+#include "../../worker/worker.hpp"
+#include "../../utils/dependencies/http/http.hpp"
+#include "../../utils/dependencies/json/json.hpp"
 
 #include <windows.h>
 #include <shellapi.h>

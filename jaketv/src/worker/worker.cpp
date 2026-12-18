@@ -9,32 +9,38 @@ namespace jaketv
 		this->stop( );
 	}
 
-	void c_worker::start( )
+	void c_worker::start( std::size_t thread_count )
 	{
 		std::lock_guard< std::mutex > lock( this->m_mutex );
 		if ( this->m_running )
 			return;
 
+		const std::size_t count = thread_count > 0 ? thread_count : 1;
 		this->m_running = true;
 		this->m_stopping = false;
-		this->m_thread = std::thread( &c_worker::run, this );
+		this->m_threads.reserve( count );
+		for ( std::size_t i = 0; i < count; i++ )
+			this->m_threads.emplace_back( &c_worker::run, this );
 	}
 
 	void c_worker::stop( )
 	{
-		std::thread worker_thread{ };
+		std::vector< std::thread > threads{ };
 		{
 			std::lock_guard< std::mutex > lock( this->m_mutex );
 			if ( !this->m_running )
 				return;
 
 			this->m_stopping = true;
-			worker_thread = std::move( this->m_thread );
+			threads.swap( this->m_threads );
 		}
 
 		this->m_condition.notify_all( );
-		if ( worker_thread.joinable( ) )
-			worker_thread.join( );
+		for ( std::thread& thread : threads )
+		{
+			if ( thread.joinable( ) )
+				thread.join( );
+		}
 
 		std::lock_guard< std::mutex > lock( this->m_mutex );
 		this->m_running = false;

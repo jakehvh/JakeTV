@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../utils/dependencies/xtream-codes/xtream-codes.hpp"
+#include "../../utils/dependencies/xtream-codes/xtream-codes.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -45,7 +45,7 @@ namespace jaketv
 		};
 
 		void on_progress( int generation, const std::string& progress );
-		void on_login( bool ok, const xtream::user_info_t& info, const xtream::server_info_t& server, const xtream::account_t& account, const std::vector< xtream::category_t >& categories, const std::vector< xtream::live_stream_t >& streams, const std::string& error, int generation );
+		void on_login( bool ok, const xtream::user_info_t& info, const xtream::server_info_t& server, const xtream::account_t& account, std::vector< xtream::category_t > categories, std::vector< xtream::live_stream_t > streams, const std::string& error, int generation );
 
 	private:
 		e_login_state m_login_state = e_login_state::login_state_logged_out;

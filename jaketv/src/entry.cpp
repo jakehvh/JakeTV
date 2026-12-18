@@ -1,14 +1,17 @@
 #include "menu/menu.hpp"
-#include "core/app_icon.hpp"
-#include "core/media_player.hpp"
-#include "core/update_checker.hpp"
-#include "core/xtream_service.hpp"
+#include "core/app_icon/app_icon.hpp"
+#include "core/epg_cache/epg_cache.hpp"
+#include "core/media_player/media_player.hpp"
+#include "core/update_checker/update_checker.hpp"
+#include "core/xtream_service/xtream_service.hpp"
 #include "worker/worker.hpp"
 
 static void shutdown( )
 {
 	jaketv::media_player.stop( );
+	jaketv::epg_worker.stop( );
 	jaketv::worker.stop( );
+	jaketv::epg_cache.flush( );
 	jaketv::release_app_icon( );
 
 	if ( jaketv::window.handle( ) )
@@ -36,6 +39,7 @@ int WINAPI WinMain( HINSTANCE instance_handle, HINSTANCE previous_instance, PSTR
 
 	jaketv::menu::init( );
 	jaketv::worker.start( );
+	jaketv::epg_worker.start( 3 );
 	jaketv::xtream_service.init( );
 	jaketv::updater.check( false );
 

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -22,7 +23,29 @@ namespace jaketv
 		playback_state_connecting = 1,
 		playback_state_playing = 2,
 		playback_state_paused = 3,
-		playback_state_error = 4
+		playback_state_error = 4,
+		playback_state_reconnecting = 5
+	};
+
+	struct media_track_t
+	{
+		int m_stream_index = -1;
+		std::string m_label{ };
+	};
+
+	struct player_stats_t
+	{
+		bool m_hardware_active = false;
+		int m_width = 0;
+		int m_height = 0;
+		double m_fps = 0.0;
+		std::uint64_t m_bitrate_bps = 0;
+		std::uint64_t m_frames_decoded = 0;
+		std::uint64_t m_frames_dropped = 0;
+		std::uint64_t m_audio_underruns = 0;
+		int m_reconnects = 0;
+		std::size_t m_queue_frames = 0;
+		double m_queue_seconds = 0.0;
 	};
 
 	struct playback_session_t;
@@ -42,6 +65,7 @@ namespace jaketv
 		void toggle_pause( );
 		void set_volume( float volume );
 		void set_muted( bool muted );
+		void set_hardware_decoding( bool enabled );
 		void update( );
 
 		e_playback_state state( ) const;
@@ -51,10 +75,21 @@ namespace jaketv
 		int video_height( ) const;
 		float volume( ) const;
 		bool muted( ) const;
+		bool hardware_decoding( ) const;
+		player_stats_t stats( ) const;
+		std::vector< media_track_t > audio_tracks( ) const;
+		std::vector< media_track_t > subtitle_tracks( ) const;
+		int current_audio_track( ) const;
+		int current_subtitle_track( ) const;
+		void select_audio_track( int stream_index );
+		void select_subtitle_track( int stream_index );
+		std::string subtitle_text( ) const;
 
 	private:
 		friend struct playback_session_t;
 
+		static int interrupt_callback( void* opaque );
+		void start( const std::string& url );
 		void playback_thread( const std::string& url );
 		void presentation_thread( );
 		void audio_thread( );
@@ -74,9 +109,35 @@ namespace jaketv
 		double audio_clock_now( ) const;
 		bool wait_audio_space( );
 		void set_error( const std::string& message );
+		void set_reconnecting( const std::string& message );
+		void set_subtitle_text( const std::string& text );
 		void release_texture( );
 
 	private:
+		std::string m_url{ };
+		mutable std::mutex m_tracks_mutex{ };
+		std::vector< media_track_t > m_audio_tracks{ };
+		std::vector< media_track_t > m_subtitle_tracks{ };
+		std::atomic< int > m_preferred_audio_index{ -1 };
+		std::atomic< int > m_preferred_subtitle_index{ -1 };
+		std::atomic< int > m_active_audio_index{ -1 };
+		std::atomic< int > m_active_subtitle_index{ -1 };
+		mutable std::mutex m_subtitle_text_mutex{ };
+		std::string m_subtitle_text{ };
+
+		std::atomic< bool > m_hardware_decoding{ true };
+		std::atomic< bool > m_hardware_active{ false };
+		std::atomic< std::int64_t > m_io_deadline_ns{ 0 };
+		std::atomic< std::int64_t > m_last_video_ns{ 0 };
+		std::atomic< bool > m_attempt_has_frame{ false };
+		std::atomic< std::uint64_t > m_stat_bitrate_bps{ 0 };
+		std::atomic< std::uint64_t > m_stat_frames_decoded{ 0 };
+		std::atomic< std::uint64_t > m_stat_frames_dropped{ 0 };
+		std::atomic< std::uint64_t > m_stat_audio_underruns{ 0 };
+		std::atomic< int > m_stat_reconnects{ 0 };
+		std::atomic< int > m_stat_width{ 0 };
+		std::atomic< int > m_stat_height{ 0 };
+		std::atomic< std::uint32_t > m_stat_fps_x100{ 0 };
 		std::thread m_playback_thread{ };
 		std::thread m_presentation_thread{ };
 		std::thread m_audio_thread{ };
