@@ -45,4 +45,7 @@ namespace jaketv
 
 	inline c_worker worker;
 	inline c_worker epg_worker;
+	inline c_worker media_worker;
+	inline c_worker detail_worker;
+	inline c_worker poster_worker;
 }

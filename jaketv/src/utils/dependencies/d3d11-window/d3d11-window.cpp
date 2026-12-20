@@ -79,6 +79,8 @@ namespace jaketv
 
 		this->m_resize_width = 0;
 		this->m_resize_height = 0;
+		this->m_normal_width = 0;
+		this->m_normal_height = 0;
 		this->m_maximized = false;
 		this->m_fullscreen = false;
 		this->m_fullscreen_restore_rect = { };
@@ -95,6 +97,25 @@ namespace jaketv
 
 		ImGui_ImplWin32_EnableDpiAwareness( );
 		float main_scale = ImGui_ImplWin32_GetDpiScaleForMonitor( MonitorFromPoint( POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ) );
+
+		MONITORINFO monitor_info{ sizeof( monitor_info ) };
+		if ( GetMonitorInfoW( MonitorFromPoint( POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &monitor_info ) )
+		{
+			const int work_width = monitor_info.rcWork.right - monitor_info.rcWork.left;
+			const int work_height = monitor_info.rcWork.bottom - monitor_info.rcWork.top;
+			if ( width > work_width )
+				width = work_width;
+			if ( height > work_height )
+				height = work_height;
+		}
+
+		if ( width < 680 )
+			width = 680;
+		if ( height < 460 )
+			height = 460;
+
+		this->m_normal_width = static_cast< UINT >( width );
+		this->m_normal_height = static_cast< UINT >( height );
 
 		HICON icon_big = static_cast< HICON >( LoadImageW( instance, MAKEINTRESOURCEW( IDI_APP_ICON ), IMAGE_ICON, GetSystemMetrics( SM_CXICON ), GetSystemMetrics( SM_CYICON ), LR_DEFAULTCOLOR | LR_SHARED ) );
 		HICON icon_small = static_cast< HICON >( LoadImageW( instance, MAKEINTRESOURCEW( IDI_APP_ICON ), IMAGE_ICON, GetSystemMetrics( SM_CXSMICON ), GetSystemMetrics( SM_CYSMICON ), LR_DEFAULTCOLOR | LR_SHARED ) );
@@ -216,6 +237,12 @@ namespace jaketv
 
 	void d3d11_window::set_resize( UINT width, UINT height )
 	{
+		if ( width > 0 && height > 0 && !this->m_maximized && !this->m_fullscreen )
+		{
+			this->m_normal_width = width;
+			this->m_normal_height = height;
+		}
+
 		this->m_resize_width = width;
 		this->m_resize_height = height;
 	}

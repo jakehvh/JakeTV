@@ -1,14 +1,21 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "xtream-codes.hpp"
 
 #include "../http/http.hpp"
 #include "../json/json.hpp"
+#include "../../utils.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <iterator>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -64,23 +71,27 @@ namespace jaketv::xtream
 		return url;
 	}
 
-	static bool fetch_body( const std::string& url, std::string& body, std::string& error, const transfer_progress_t& progress = { } )
+	static bool fetch_body( const std::string& url, std::string& body, std::string& error, const transfer_progress_t& progress = { }, long timeout_seconds = 20 )
 	{
-		const http_response_t response = http_get( url, progress );
+		LOG( "[xtream] GET %s\n", url.c_str( ) );
+		const http_response_t response = http_get( url, progress, timeout_seconds );
 
 		if ( !response.m_ok )
 		{
 			error = response.m_error.empty( ) ? "Request failed" : response.m_error;
+			LOG( "[xtream] request failed: %s\n", error.c_str( ) );
 			return false;
 		}
 
 		if ( response.m_status < 200 || response.m_status >= 300 )
 		{
 			error = "HTTP " + std::to_string( response.m_status );
+			LOG( "[xtream] HTTP %ld (%zu bytes)\n", response.m_status, response.m_body.size( ) );
 			return false;
 		}
 
 		body = response.m_body;
+		LOG( "[xtream] HTTP %ld (%zu bytes)\n", response.m_status, body.size( ) );
 
 		return true;
 	}
@@ -343,6 +354,76 @@ namespace jaketv::xtream
 		out.push_back( std::move( stream ) );
 	}
 
+	static double parse_number( const std::string& text )
+	{
+		if ( text.empty( ) )
+			return 0.0;
+
+		char* end = nullptr;
+		const double value = std::strtod( text.c_str( ), &end );
+		if ( end == text.c_str( ) || value < 0.0 )
+			return 0.0;
+
+		return value;
+	}
+
+	static void append_vod_stream( const nlohmann::json& item, std::vector< vod_stream_t >& out )
+	{
+		if ( !item.is_object( ) )
+			return;
+
+		vod_stream_t stream{ };
+		stream.m_num = static_cast< int >( json_int( item, "num", 0 ) );
+		stream.m_stream_id = static_cast< int >( json_int( item, "stream_id", 0 ) );
+		stream.m_name = json_string( item, "name" );
+		stream.m_category_id = json_string( item, "category_id" );
+		const auto category_ids = item.find( "category_ids" );
+		if ( category_ids != item.end( ) && category_ids->is_array( ) )
+		{
+			for ( const nlohmann::json& category_entry : *category_ids )
+			{
+				if ( category_entry.is_string( ) )
+				{
+					const std::string id = category_entry.get< std::string >( );
+					if ( !id.empty( ) )
+						stream.m_category_ids.push_back( id );
+				}
+				else if ( category_entry.is_number_unsigned( ) )
+				{
+					stream.m_category_ids.push_back( std::to_string( category_entry.get< std::uint64_t >( ) ) );
+				}
+				else if ( category_entry.is_number_integer( ) )
+				{
+					stream.m_category_ids.push_back( std::to_string( category_entry.get< std::int64_t >( ) ) );
+				}
+			}
+		}
+		if ( !stream.m_category_id.empty( ) && std::find( stream.m_category_ids.begin( ), stream.m_category_ids.end( ), stream.m_category_id ) == stream.m_category_ids.end( ) )
+			stream.m_category_ids.push_back( stream.m_category_id );
+		stream.m_icon = json_string( item, "stream_icon" );
+		stream.m_container_extension = json_string( item, "container_extension" );
+		stream.m_rating = json_string( item, "rating" );
+		stream.m_added = json_int( item, "added", 0 );
+		stream.m_direct_source = json_string( item, "direct_source" );
+
+		double rating_value = parse_number( json_string( item, "rating_5based" ) );
+		if ( rating_value <= 0.0 )
+			rating_value = parse_number( stream.m_rating );
+		stream.m_rating_value = rating_value;
+
+		if ( stream.m_rating.empty( ) && rating_value > 0.0 )
+		{
+			char rating_buf[ 32 ]{ };
+			std::snprintf( rating_buf, sizeof( rating_buf ), "%.1f", rating_value );
+			stream.m_rating = rating_buf;
+		}
+
+		if ( stream.m_stream_id == 0 )
+			return;
+
+		out.push_back( std::move( stream ) );
+	}
+
 	static bool split_json_array( const std::string& body, std::vector< std::pair< std::size_t, std::size_t > >& ranges )
 	{
 		ranges.clear( );
@@ -549,6 +630,146 @@ namespace jaketv::xtream
 		return true;
 	}
 
+	static void parse_vod_stream_chunk( const std::string& body, std::size_t start, std::size_t end, std::vector< vod_stream_t >& out, bool& ok )
+	{
+		ok = false;
+		std::string chunk{ };
+		chunk.reserve( end - start + 2 );
+		chunk.push_back( '[' );
+		chunk.append( body, start, end - start );
+		chunk.push_back( ']' );
+
+		const nlohmann::json root = nlohmann::json::parse( chunk, nullptr, false );
+		if ( root.is_discarded( ) || !root.is_array( ) )
+			return;
+
+		out.reserve( out.size( ) + root.size( ) );
+		for ( const nlohmann::json& item : root )
+			append_vod_stream( item, out );
+		ok = true;
+	}
+
+	static bool parse_vod_streams_json( const std::string& body, std::vector< vod_stream_t >& out, std::string& error )
+	{
+		out.clear( );
+		std::vector< std::pair< std::size_t, std::size_t > > ranges{ };
+		if ( split_json_array( body, ranges ) )
+		{
+			if ( ranges.empty( ) )
+				return true;
+
+			struct chunk_result_t
+			{
+				std::vector< vod_stream_t > m_streams{ };
+				bool m_ok = false;
+			};
+
+			const std::size_t thread_count = std::min< std::size_t >( 4, ranges.size( ) );
+			std::vector< chunk_result_t > results( thread_count );
+			std::vector< std::thread > threads{ };
+			threads.reserve( thread_count );
+			for ( std::size_t i = 0; i < thread_count; i++ )
+			{
+				const std::size_t first = ranges.size( ) * i / thread_count;
+				const std::size_t last = ranges.size( ) * ( i + 1 ) / thread_count;
+				if ( first >= last )
+					continue;
+
+				const std::size_t start = ranges[ first ].first;
+				const std::size_t end = ranges[ last - 1 ].second;
+				threads.emplace_back( [ &body, start, end, &results, i ]
+				{
+					parse_vod_stream_chunk( body, start, end, results[ i ].m_streams, results[ i ].m_ok );
+				} );
+			}
+
+			for ( std::thread& thread : threads )
+				thread.join( );
+
+			for ( const chunk_result_t& result : results )
+			{
+				if ( !result.m_ok )
+				{
+					error = "Invalid JSON response";
+					return false;
+				}
+			}
+
+			std::size_t total = 0;
+			for ( const chunk_result_t& result : results )
+				total += result.m_streams.size( );
+
+			out.reserve( total );
+			for ( chunk_result_t& result : results )
+				out.insert( out.end( ), std::make_move_iterator( result.m_streams.begin( ) ), std::make_move_iterator( result.m_streams.end( ) ) );
+
+			return true;
+		}
+
+		const nlohmann::json root = nlohmann::json::parse( body, nullptr, false );
+		if ( root.is_discarded( ) )
+		{
+			error = "Invalid JSON response";
+			return false;
+		}
+
+		if ( !root.is_array( ) )
+		{
+			error = json_string( root, "message" );
+			if ( error.empty( ) )
+				error = "Unexpected response from server";
+
+			return false;
+		}
+
+		out.reserve( root.size( ) );
+		for ( const nlohmann::json& item : root )
+			append_vod_stream( item, out );
+
+		return true;
+	}
+
+	static void deduplicate_vod_streams( std::vector< vod_stream_t >& streams )
+	{
+		std::vector< vod_stream_t > unique{ };
+		unique.reserve( streams.size( ) );
+		std::unordered_map< int, std::size_t > index{ };
+
+		for ( vod_stream_t& stream : streams )
+		{
+			const auto existing = index.find( stream.m_stream_id );
+			if ( existing == index.end( ) )
+			{
+				index[ stream.m_stream_id ] = unique.size( );
+				unique.push_back( std::move( stream ) );
+				continue;
+			}
+
+			vod_stream_t& target = unique[ existing->second ];
+			if ( !stream.m_category_id.empty( ) && std::find( target.m_category_ids.begin( ), target.m_category_ids.end( ), stream.m_category_id ) == target.m_category_ids.end( ) )
+				target.m_category_ids.push_back( stream.m_category_id );
+			for ( const std::string& category_id : stream.m_category_ids )
+			{
+				if ( !category_id.empty( ) && std::find( target.m_category_ids.begin( ), target.m_category_ids.end( ), category_id ) == target.m_category_ids.end( ) )
+					target.m_category_ids.push_back( category_id );
+			}
+			if ( target.m_icon.empty( ) )
+				target.m_icon = stream.m_icon;
+			if ( target.m_rating.empty( ) )
+				target.m_rating = stream.m_rating;
+			if ( target.m_rating_value <= 0.0 )
+				target.m_rating_value = stream.m_rating_value;
+			if ( target.m_added <= 0 )
+				target.m_added = stream.m_added;
+			if ( target.m_container_extension.empty( ) )
+				target.m_container_extension = stream.m_container_extension;
+			if ( target.m_direct_source.empty( ) )
+				target.m_direct_source = stream.m_direct_source;
+		}
+
+		streams = std::move( unique );
+	}
+
 	static bool fetch_categories( const account_t& account, const std::string& action, std::vector< category_t >& out, std::string& error )
 	{
 		nlohmann::json root{ };
@@ -634,14 +855,10 @@ namespace jaketv::xtream
 		this->m_account = account;
 	}
 
-	bool c_client::login( user_info_t& info, server_info_t& server, std::string& error ) const
+	static bool parse_account_info_json( const nlohmann::json& root, user_info_t& info, server_info_t& server, std::string& error )
 	{
 		info = user_info_t{ };
 		server = server_info_t{ };
-
-		nlohmann::json root{ };
-		if ( !request_json( this->m_account, "", root, error ) )
-			return false;
 
 		const nlohmann::json* user = find_object( root, "user_info" );
 		if ( user == nullptr )
@@ -656,6 +873,20 @@ namespace jaketv::xtream
 		info.m_username = json_string( *user, "username" );
 		info.m_exp_date = json_string( *user, "exp_date" );
 		info.m_max_connections = static_cast< int >( json_int( *user, "max_connections", 0 ) );
+		info.m_is_trial = json_bool( *user, "is_trial" );
+		info.m_created_at = json_string( *user, "created_at" );
+
+		const char* active_keys[] = { "active_cons", "active_conns", "active_connections", "connections" };
+		for ( const char* key : active_keys )
+		{
+			const auto active = user->find( key );
+			if ( active != user->end( ) && !active->is_null( ) )
+			{
+				info.m_active_connections = static_cast< int >( json_int( *user, key, 0 ) );
+				info.m_has_active_connections = true;
+				break;
+			}
+		}
 
 		const nlohmann::json* srv = find_object( root, "server_info" );
 		if ( srv != nullptr )
@@ -667,6 +898,37 @@ namespace jaketv::xtream
 			server.m_timezone = json_string( *srv, "timezone" );
 			server.m_timestamp_now = json_int( *srv, "timestamp_now", 0 );
 		}
+
+		return true;
+	}
+
+	bool c_client::login( user_info_t& info, server_info_t& server, std::string& error ) const
+	{
+		nlohmann::json root{ };
+		if ( !request_json( this->m_account, "", root, error ) )
+			return false;
+		if ( !parse_account_info_json( root, info, server, error ) )
+			return false;
+
+		if ( !info.m_authenticated )
+		{
+			error = info.m_message;
+			if ( error.empty( ) )
+				error = info.m_status.empty( ) ? "Authentication failed" : info.m_status;
+
+			return false;
+		}
+
+		return true;
+	}
+
+	bool c_client::get_account_info( user_info_t& info, server_info_t& server, std::string& error ) const
+	{
+		nlohmann::json root{ };
+		if ( !request_json( this->m_account, "", root, error ) )
+			return false;
+		if ( !parse_account_info_json( root, info, server, error ) )
+			return false;
 
 		if ( !info.m_authenticated )
 		{
@@ -708,49 +970,85 @@ namespace jaketv::xtream
 		return parse_live_streams_json( body, out, error );
 	}
 
-	bool c_client::get_vod_streams( std::vector< vod_stream_t >& out, std::string& error, const std::string& category_id ) const
+	bool c_client::get_vod_streams( std::vector< vod_stream_t >& out, std::string& error, const std::string& category_id, const transfer_progress_t& progress ) const
 	{
 		std::string extra = "action=get_vod_streams";
 		if ( !category_id.empty( ) )
 			extra += "&category_id=" + url_encode( category_id );
 
-		nlohmann::json root{ };
-		if ( !request_array( this->m_account, extra, root, error ) )
+		std::string body{ };
+		if ( !fetch_body( api_url( this->m_account, extra ), body, error, progress, 60 ) )
 			return false;
 
-		out.clear( );
-		for ( const nlohmann::json& item : root )
+		if ( !parse_vod_streams_json( body, out, error ) )
+			return false;
+
+		deduplicate_vod_streams( out );
+		return true;
+	}
+
+	bool c_client::get_vod_info( int vod_id, vod_info_t& out, std::string& error ) const
+	{
+		out = vod_info_t{ };
+		if ( vod_id <= 0 )
 		{
-			if ( !item.is_object( ) )
-				continue;
+			error = "Invalid movie";
+			return false;
+		}
 
-			vod_stream_t stream{ };
-			stream.m_num = static_cast< int >( json_int( item, "num", 0 ) );
-			stream.m_stream_id = static_cast< int >( json_int( item, "stream_id", 0 ) );
-			stream.m_name = json_string( item, "name" );
-			stream.m_category_id = json_string( item, "category_id" );
-			stream.m_icon = json_string( item, "stream_icon" );
-			stream.m_container_extension = json_string( item, "container_extension" );
-			stream.m_rating = json_string( item, "rating" );
-			stream.m_direct_source = json_string( item, "direct_source" );
+		nlohmann::json root{ };
+		if ( !request_json( this->m_account, "action=get_vod_info&vod_id=" + std::to_string( vod_id ), root, error ) )
+			return false;
 
-			if ( stream.m_stream_id == 0 )
-				continue;
+		if ( !root.is_object( ) )
+		{
+			error = "Unexpected response from server";
+			return false;
+		}
 
-			out.push_back( stream );
+		const nlohmann::json* info = find_object( root, "info" );
+		if ( info == nullptr )
+			info = &root;
+
+		out.m_plot = json_text( *info, "plot" );
+		if ( out.m_plot.empty( ) )
+			out.m_plot = json_text( *info, "description" );
+		out.m_cast = json_text( *info, "cast" );
+		out.m_director = json_text( *info, "director" );
+		out.m_genre = json_text( *info, "genre" );
+		out.m_release_date = json_string( *info, "releaseDate" );
+		if ( out.m_release_date.empty( ) )
+			out.m_release_date = json_string( *info, "releasedate" );
+		if ( out.m_release_date.empty( ) )
+			out.m_release_date = json_string( *info, "release_date" );
+		out.m_duration = json_string( *info, "duration" );
+		out.m_rating = json_string( *info, "rating" );
+		out.m_image = json_string( *info, "movie_image" );
+		if ( out.m_image.empty( ) )
+			out.m_image = json_string( *info, "cover" );
+		out.m_trailer = json_string( *info, "youtube_trailer" );
+		out.m_backdrop = json_string( *info, "backdrop" );
+
+		const auto backdrop = info->find( "backdrop_path" );
+		if ( backdrop != info->end( ) )
+		{
+			if ( backdrop->is_string( ) )
+				out.m_backdrop = backdrop->get< std::string >( );
+			else if ( backdrop->is_array( ) && !backdrop->empty( ) && backdrop->front( ).is_string( ) )
+				out.m_backdrop = backdrop->front( ).get< std::string >( );
 		}
 
 		return true;
 	}
 
-	bool c_client::get_series( std::vector< series_t >& out, std::string& error, const std::string& category_id ) const
+	bool c_client::get_series( std::vector< series_t >& out, std::string& error, const std::string& category_id, const transfer_progress_t& progress ) const
 	{
 		std::string extra = "action=get_series";
 		if ( !category_id.empty( ) )
 			extra += "&category_id=" + url_encode( category_id );
 
 		nlohmann::json root{ };
-		if ( !request_array( this->m_account, extra, root, error ) )
+		if ( !request_array( this->m_account, extra, root, error, progress ) )
 			return false;
 
 		out.clear( );
@@ -764,16 +1062,51 @@ namespace jaketv::xtream
 			series.m_series_id = static_cast< int >( json_int( item, "series_id", 0 ) );
 			series.m_name = json_string( item, "name" );
 			series.m_category_id = json_string( item, "category_id" );
+			const auto category_ids = item.find( "category_ids" );
+			if ( category_ids != item.end( ) && category_ids->is_array( ) )
+			{
+				for ( const nlohmann::json& category_entry : *category_ids )
+				{
+					if ( category_entry.is_string( ) )
+					{
+						const std::string id = category_entry.get< std::string >( );
+						if ( !id.empty( ) )
+							series.m_category_ids.push_back( id );
+					}
+					else if ( category_entry.is_number_unsigned( ) )
+					{
+						series.m_category_ids.push_back( std::to_string( category_entry.get< std::uint64_t >( ) ) );
+					}
+					else if ( category_entry.is_number_integer( ) )
+					{
+						series.m_category_ids.push_back( std::to_string( category_entry.get< std::int64_t >( ) ) );
+					}
+				}
+			}
+			if ( !series.m_category_id.empty( ) && std::find( series.m_category_ids.begin( ), series.m_category_ids.end( ), series.m_category_id ) == series.m_category_ids.end( ) )
+				series.m_category_ids.push_back( series.m_category_id );
 			series.m_cover = json_string( item, "cover" );
-			series.m_plot = json_string( item, "plot" );
-			series.m_cast = json_string( item, "cast" );
-			series.m_director = json_string( item, "director" );
-			series.m_genre = json_string( item, "genre" );
+			series.m_backdrop = json_string( item, "backdrop_path" );
+			series.m_plot = json_text( item, "plot" );
+			series.m_cast = json_text( item, "cast" );
+			series.m_director = json_text( item, "director" );
+			series.m_genre = json_text( item, "genre" );
 			series.m_release_date = json_string( item, "releaseDate" );
 			if ( series.m_release_date.empty( ) )
 				series.m_release_date = json_string( item, "release_date" );
-
 			series.m_rating = json_string( item, "rating" );
+			series.m_trailer = json_string( item, "youtube_trailer" );
+
+			double rating_value = parse_number( json_string( item, "rating_5based" ) );
+			if ( rating_value <= 0.0 )
+				rating_value = parse_number( series.m_rating );
+			series.m_rating_value = rating_value;
+			if ( series.m_rating.empty( ) && rating_value > 0.0 )
+			{
+				char rating_buf[ 32 ]{ };
+				std::snprintf( rating_buf, sizeof( rating_buf ), "%.1f", rating_value );
+				series.m_rating = rating_buf;
+			}
 
 			if ( series.m_series_id == 0 )
 				continue;
@@ -781,6 +1114,132 @@ namespace jaketv::xtream
 			out.push_back( series );
 		}
 
+		return true;
+	}
+
+	static void append_series_episode( const nlohmann::json& item, int season_number, int fallback_num, std::vector< episode_t >& out )
+	{
+		if ( !item.is_object( ) )
+			return;
+
+		episode_t episode{ };
+		episode.m_id = static_cast< int >( json_int( item, "id", json_int( item, "stream_id", 0 ) ) );
+		episode.m_episode_num = static_cast< int >( json_int( item, "episode_num", fallback_num ) );
+		episode.m_season = static_cast< int >( json_int( item, "season", season_number ) );
+		episode.m_container_extension = json_string( item, "container_extension" );
+		if ( episode.m_id <= 0 )
+			return;
+
+		std::string title = json_string( item, "title" );
+		const std::size_t separator = title.rfind( " - " );
+		if ( separator != std::string::npos && separator + 3 < title.size( ) )
+			title = title.substr( separator + 3 );
+		episode.m_title = std::move( title );
+		if ( episode.m_episode_num <= 0 )
+			episode.m_episode_num = fallback_num;
+		if ( episode.m_season <= 0 )
+			episode.m_season = season_number;
+
+		const nlohmann::json* info = find_object( item, "info" );
+		if ( info != nullptr )
+		{
+			if ( episode.m_title.empty( ) )
+				episode.m_title = json_text( *info, "title" );
+			episode.m_duration = json_string( *info, "duration" );
+			episode.m_rating = json_string( *info, "rating" );
+			episode.m_image = json_string( *info, "movie_image" );
+			episode.m_air_date = json_string( *info, "air_date" );
+		}
+
+		out.push_back( std::move( episode ) );
+	}
+
+	static void append_series_season( int season_number, const nlohmann::json& list, series_info_t& out )
+	{
+		if ( season_number <= 0 || !list.is_array( ) )
+			return;
+
+		season_t season{ };
+		season.m_season = season_number;
+		int fallback_num = 1;
+		for ( const nlohmann::json& item : list )
+		{
+			append_series_episode( item, season_number, fallback_num, season.m_episodes );
+			fallback_num++;
+		}
+
+		if ( season.m_episodes.empty( ) )
+			return;
+
+		std::stable_sort( season.m_episodes.begin( ), season.m_episodes.end( ), [ ]( const episode_t& a, const episode_t& b )
+		{
+			if ( a.m_episode_num != b.m_episode_num )
+				return a.m_episode_num < b.m_episode_num;
+			return a.m_id < b.m_id;
+		} );
+		out.m_seasons.push_back( std::move( season ) );
+	}
+
+	bool c_client::get_series_info( int series_id, series_info_t& out, std::string& error ) const
+	{
+		out = series_info_t{ };
+		if ( series_id <= 0 )
+		{
+			error = "Invalid series";
+			return false;
+		}
+
+		nlohmann::json root{ };
+		if ( !request_json( this->m_account, "action=get_series_info&series_id=" + std::to_string( series_id ), root, error ) )
+			return false;
+
+		if ( !root.is_object( ) )
+		{
+			error = "Unexpected response from server";
+			return false;
+		}
+
+		const auto episodes = root.find( "episodes" );
+		if ( episodes == root.end( ) || episodes->is_null( ) )
+			return true;
+
+		if ( episodes->is_object( ) )
+		{
+			for ( auto it = episodes->begin( ); it != episodes->end( ); ++it )
+			{
+				const int season_number = std::atoi( it.key( ).c_str( ) );
+				append_series_season( season_number, it.value( ), out );
+			}
+		}
+		else if ( episodes->is_array( ) )
+		{
+			for ( const nlohmann::json& entry : *episodes )
+			{
+				if ( !entry.is_object( ) )
+					continue;
+				const int season_number = static_cast< int >( json_int( entry, "season", 0 ) );
+				const auto list = entry.find( "episodes" );
+				if ( list != entry.end( ) )
+					append_series_season( season_number, *list, out );
+				else
+				{
+					std::vector< episode_t > single{ };
+					append_series_episode( entry, season_number, 1, single );
+					if ( !single.empty( ) )
+					{
+						season_t season{ };
+						season.m_season = season_number > 0 ? season_number : 1;
+						season.m_episodes = std::move( single );
+						out.m_seasons.push_back( std::move( season ) );
+					}
+				}
+			}
+		}
+
+		std::stable_sort( out.m_seasons.begin( ), out.m_seasons.end( ), [ ]( const season_t& a, const season_t& b )
+		{
+			return a.m_season < b.m_season;
+		} );
 		return true;
 	}
 

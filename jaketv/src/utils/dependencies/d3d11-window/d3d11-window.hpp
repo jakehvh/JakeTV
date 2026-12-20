@@ -45,6 +45,12 @@ namespace jaketv
 
 		void set_resize( UINT width, UINT height );
 
+		void normal_size( UINT& width, UINT& height ) const
+		{
+			width = this->m_normal_width;
+			height = this->m_normal_height;
+		}
+
 		HWND handle( ) const
 		{
 			return this->m_window_handle;
@@ -77,6 +83,8 @@ namespace jaketv
 
 		UINT m_resize_width = 0;
 		UINT m_resize_height = 0;
+		UINT m_normal_width = 0;
+		UINT m_normal_height = 0;
 
 		ID3D11Device* m_device = nullptr;
 		ID3D11DeviceContext* m_device_context = nullptr;

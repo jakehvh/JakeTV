@@ -6,11 +6,11 @@
 
 namespace jaketv
 {
-	bool decode_image( const std::string& data, image_t& out, int max_size )
+	bool decode_image( const std::string& data, image_t& out, int max_size, int max_source_size, std::size_t max_bytes )
 	{
 		out = image_t{ };
 
-		if ( data.empty( ) || data.size( ) > 2u * 1024u * 1024u )
+		if ( data.empty( ) || data.size( ) > max_bytes )
 			return false;
 
 		const stbi_uc* buffer = reinterpret_cast< const stbi_uc* >( data.data( ) );
@@ -22,7 +22,7 @@ namespace jaketv
 		if ( !stbi_info_from_memory( buffer, length, &width, &height, &channels ) )
 			return false;
 
-		if ( width <= 0 || height <= 0 || width > 1024 || height > 1024 )
+		if ( width <= 0 || height <= 0 || width > max_source_size || height > max_source_size )
 			return false;
 
 		int decoded_width = 0;

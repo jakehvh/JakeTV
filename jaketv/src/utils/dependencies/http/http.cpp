@@ -21,7 +21,28 @@ namespace jaketv
 			return 0;
 		}
 
-		http_response_t http_get( const std::string& url, const http_progress_t& progress )
+		struct curl_handle_t
+		{
+			CURL* m_handle = nullptr;
+
+			~curl_handle_t( )
+			{
+				if ( this->m_handle != nullptr )
+					curl_easy_cleanup( this->m_handle );
+			}
+		};
+
+		static CURL* thread_curl( )
+		{
+			static thread_local curl_handle_t holder;
+			if ( holder.m_handle == nullptr )
+				holder.m_handle = curl_easy_init( );
+			else
+				curl_easy_reset( holder.m_handle );
+			return holder.m_handle;
+		}
+
+		http_response_t http_get( const std::string& url, const http_progress_t& progress, long timeout_seconds )
 		{
 			http_response_t response{ };
 
@@ -32,7 +53,7 @@ namespace jaketv
 			return response;
 		}
 
-		CURL* curl = curl_easy_init( );
+		CURL* curl = thread_curl( );
 		if ( curl == nullptr )
 		{
 			response.m_error = "curl_easy_init failed";
@@ -43,7 +64,7 @@ namespace jaketv
 		curl_easy_setopt( curl, CURLOPT_URL, url.c_str( ) );
 		curl_easy_setopt( curl, CURLOPT_FOLLOWLOCATION, 1L );
 		curl_easy_setopt( curl, CURLOPT_CONNECTTIMEOUT, 10L );
-		curl_easy_setopt( curl, CURLOPT_TIMEOUT, 20L );
+		curl_easy_setopt( curl, CURLOPT_TIMEOUT, timeout_seconds > 0 ? timeout_seconds : 20L );
 		curl_easy_setopt( curl, CURLOPT_NOSIGNAL, 1L );
 		curl_easy_setopt( curl, CURLOPT_USERAGENT, "JakeTV/" JAKETV_VERSION_STRING );
 		curl_easy_setopt( curl, CURLOPT_ACCEPT_ENCODING, "" );
@@ -64,11 +85,9 @@ namespace jaketv
 			response.m_ok = true;
 			curl_easy_getinfo( curl, CURLINFO_RESPONSE_CODE, &response.m_status );
 		}
-		else
-			response.m_error = error_buffer[ 0 ] != '\0' ? error_buffer : curl_easy_strerror( result );
+			else
+				response.m_error = error_buffer[ 0 ] != '\0' ? error_buffer : curl_easy_strerror( result );
 
-		curl_easy_cleanup( curl );
-
-		return response;
-	}
+			return response;
+		}
 }

@@ -1,4 +1,5 @@
 #include "menu/menu.hpp"
+#include "menu/player.hpp"
 #include "core/app_icon/app_icon.hpp"
 #include "core/epg_cache/epg_cache.hpp"
 #include "core/media_player/media_player.hpp"
@@ -8,11 +9,16 @@
 
 static void shutdown( )
 {
+	jaketv::menu::player::flush_progress( );
 	jaketv::media_player.stop( );
+	jaketv::poster_worker.stop( );
+	jaketv::detail_worker.stop( );
+	jaketv::media_worker.stop( );
 	jaketv::epg_worker.stop( );
 	jaketv::worker.stop( );
 	jaketv::epg_cache.flush( );
 	jaketv::release_app_icon( );
+	jaketv::menu::save_window_size( );
 
 	if ( jaketv::window.handle( ) )
 		jaketv::window.destroy( );
@@ -30,7 +36,11 @@ int WINAPI WinMain( HINSTANCE instance_handle, HINSTANCE previous_instance, PSTR
 	freopen_s( reinterpret_cast< FILE** >( stdout ), "CONOUT$", "w", stdout );
 #endif
 
-	if ( !jaketv::window.create( instance_handle, L"JakeTVWnd", L"JakeTV" ) )
+	int width = 800;
+	int height = 600;
+	jaketv::menu::load_window_size( width, height );
+
+	if ( !jaketv::window.create( instance_handle, L"JakeTVWnd", L"JakeTV", width, height ) )
 	{
 		jaketv::utils::throw_error( "Failed to create window!" );
 		shutdown( );
@@ -40,6 +50,9 @@ int WINAPI WinMain( HINSTANCE instance_handle, HINSTANCE previous_instance, PSTR
 	jaketv::menu::init( );
 	jaketv::worker.start( );
 	jaketv::epg_worker.start( 3 );
+	jaketv::media_worker.start( 3 );
+	jaketv::detail_worker.start( 3 );
+	jaketv::poster_worker.start( 8 );
 	jaketv::xtream_service.init( );
 	jaketv::updater.check( false );
 

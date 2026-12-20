@@ -112,6 +112,26 @@ namespace jaketv::menu::win95
 		px( dl, a.x + 1.0f, a.y + 1.0f, 1.0f, h - 3.0f, c_black );
 	}
 
+	void draw_star( ImDrawList* dl, ImVec2 center, ImColor fill, ImColor outline, bool filled )
+	{
+		const float pi = 3.14159265358979323846f;
+		ImVec2 points[ 10 ]{ };
+		for ( int i = 0; i < 10; i++ )
+		{
+			const float radius = i % 2 == 0 ? 6.5f : 2.8f;
+			const float angle = -pi * 0.5f + static_cast< float >( i ) * pi / 5.0f;
+			points[ i ] = ImVec2( center.x + std::cos( angle ) * radius, center.y + std::sin( angle ) * radius );
+		}
+
+		if ( filled )
+		{
+			for ( int i = 0; i < 10; i++ )
+				dl->AddTriangleFilled( center, points[ i ], points[ ( i + 1 ) % 10 ], fill );
+		}
+
+		dl->AddPolyline( points, 10, outline, ImDrawFlags_Closed, 1.0f );
+	}
+
 	void draw_thin_sunken( ImDrawList* dl, ImVec2 a, ImVec2 b )
 	{
 		float w = b.x - a.x, h = b.y - a.y;

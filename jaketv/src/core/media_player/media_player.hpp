@@ -24,7 +24,8 @@ namespace jaketv
 		playback_state_playing = 2,
 		playback_state_paused = 3,
 		playback_state_error = 4,
-		playback_state_reconnecting = 5
+		playback_state_reconnecting = 5,
+		playback_state_ended = 6
 	};
 
 	struct media_track_t
@@ -59,6 +60,11 @@ namespace jaketv
 		c_player& operator=( const c_player& ) = delete;
 
 		void open( const std::string& url );
+		void open_vod( const std::string& url, double start_seconds = 0.0 );
+		bool is_vod( ) const;
+		double duration_seconds( ) const;
+		double position_seconds( ) const;
+		bool seek( double seconds );
 		void stop( );
 		void pause( );
 		void resume( );
@@ -66,6 +72,7 @@ namespace jaketv
 		void set_volume( float volume );
 		void set_muted( bool muted );
 		void set_hardware_decoding( bool enabled );
+		void set_buffer_mode( int mode );
 		void update( );
 
 		e_playback_state state( ) const;
@@ -76,6 +83,7 @@ namespace jaketv
 		float volume( ) const;
 		bool muted( ) const;
 		bool hardware_decoding( ) const;
+		int buffer_mode( ) const;
 		player_stats_t stats( ) const;
 		std::vector< media_track_t > audio_tracks( ) const;
 		std::vector< media_track_t > subtitle_tracks( ) const;
@@ -89,6 +97,7 @@ namespace jaketv
 		friend struct playback_session_t;
 
 		static int interrupt_callback( void* opaque );
+		void open_internal( const std::string& url, bool vod, double start_seconds );
 		void start( const std::string& url );
 		void playback_thread( const std::string& url );
 		void presentation_thread( );
@@ -126,6 +135,11 @@ namespace jaketv
 		std::string m_subtitle_text{ };
 
 		std::atomic< bool > m_hardware_decoding{ true };
+		std::atomic< int > m_buffer_mode{ 1 };
+		std::atomic< bool > m_video_on_demand{ false };
+		std::atomic< double > m_start_seconds{ 0.0 };
+		std::atomic< double > m_duration_seconds{ 0.0 };
+		std::atomic< double > m_position_seconds{ 0.0 };
 		std::atomic< bool > m_hardware_active{ false };
 		std::atomic< std::int64_t > m_io_deadline_ns{ 0 };
 		std::atomic< std::int64_t > m_last_video_ns{ 0 };

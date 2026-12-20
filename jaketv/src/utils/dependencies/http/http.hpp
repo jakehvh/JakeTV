@@ -16,5 +16,5 @@ namespace jaketv
 
 	using http_progress_t = std::function< void( std::uint64_t downloaded, std::uint64_t total ) >;
 
-	http_response_t http_get( const std::string& url, const http_progress_t& progress = { } );
+	http_response_t http_get( const std::string& url, const http_progress_t& progress = { }, long timeout_seconds = 20 );
 }

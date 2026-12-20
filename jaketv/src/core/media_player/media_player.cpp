@@ -43,20 +43,58 @@ namespace jaketv
 	static const int audio_channels = 2;
 	static const std::size_t audio_ring_capacity = static_cast< std::size_t >( audio_sample_rate ) * audio_channels * 3;
 	static const std::size_t audio_high_water = static_cast< std::size_t >( audio_sample_rate ) * audio_channels * 3 / 4;
-	static const std::size_t audio_prefill_samples = static_cast< std::size_t >( audio_sample_rate ) * audio_channels / 4;
 	static const int audio_buffer_ms = 100;
 	static const int max_video_width = 1920;
 	static const int max_video_height = 1080;
 	static const double max_clock_jump_seconds = 3600.0;
-	static const std::size_t video_queue_max_frames = 120;
-	static const double video_queue_max_seconds = 1.5;
-	static const double video_prefill_seconds = 0.75;
-	static const int video_prefill_timeout_ms = 5000;
-	static const long long video_starve_reset_ms = 120;
 	static const long long max_video_late_ms = 250;
-	static const int stall_timeout_ms = 4000;
-	static const int reconnect_base_delay_ms = 500;
-	static const int reconnect_max_delay_ms = 3000;
+
+	struct buffer_config_t
+	{
+		int m_video_prefill_ms = 750;
+		int m_video_queue_max_frames = 120;
+		double m_video_queue_max_seconds = 1.5;
+		int m_video_prefill_timeout_ms = 5000;
+		int m_video_starve_reset_ms = 120;
+		int m_stall_timeout_ms = 4000;
+		int m_reconnect_base_delay_ms = 500;
+		int m_reconnect_max_delay_ms = 3000;
+		std::size_t m_audio_prefill_samples = static_cast< std::size_t >( audio_sample_rate ) * audio_channels / 4;
+	};
+
+	static buffer_config_t buffer_config_for_mode( int mode )
+	{
+		buffer_config_t config{ };
+		if ( mode == 0 )
+		{
+			config.m_video_prefill_ms = 350;
+			config.m_video_queue_max_frames = 60;
+			config.m_video_queue_max_seconds = 0.75;
+			config.m_video_prefill_timeout_ms = 3000;
+			config.m_video_starve_reset_ms = 100;
+			config.m_stall_timeout_ms = 2500;
+			config.m_reconnect_base_delay_ms = 250;
+			config.m_reconnect_max_delay_ms = 1500;
+			config.m_audio_prefill_samples = static_cast< std::size_t >( audio_sample_rate ) * audio_channels / 10;
+			return config;
+		}
+
+		if ( mode == 2 )
+		{
+			config.m_video_prefill_ms = 1250;
+			config.m_video_queue_max_frames = 240;
+			config.m_video_queue_max_seconds = 2.5;
+			config.m_video_prefill_timeout_ms = 8000;
+			config.m_video_starve_reset_ms = 180;
+			config.m_stall_timeout_ms = 6000;
+			config.m_reconnect_base_delay_ms = 750;
+			config.m_reconnect_max_delay_ms = 4000;
+			config.m_audio_prefill_samples = static_cast< std::size_t >( audio_sample_rate ) * audio_channels / 2;
+			return config;
+		}
+
+		return config;
+	}
 
 	struct audio_output_t
 	{
@@ -92,10 +130,10 @@ namespace jaketv
 		return deadline > 0 && steady_now_ns( ) > deadline ? 1 : 0;
 	}
 
-	static int reconnect_delay_ms( int attempt )
+	static int reconnect_delay_ms( int attempt, const buffer_config_t& config )
 	{
 		const int shift = std::clamp( attempt, 0, 3 );
-		return std::min( reconnect_base_delay_ms << shift, reconnect_max_delay_ms );
+		return std::min( config.m_reconnect_base_delay_ms << shift, config.m_reconnect_max_delay_ms );
 	}
 
 	static AVPixelFormat select_hw_pixel_format( AVCodecContext*, const AVPixelFormat* formats )
@@ -357,6 +395,7 @@ namespace jaketv
 		std::mutex m_subtitle_mutex{ };
 		std::deque< subtitle_event_t > m_subtitles{ };
 		double m_last_pts = 0.0;
+		double m_start_pts = 0.0;
 		double m_frame_step = 0.04;
 		bool m_has_pts = false;
 		double m_audio_next_pts = 0.0;
@@ -424,6 +463,7 @@ namespace jaketv
 		this->m_prefer_hardware = false;
 		this->m_open_error.clear( );
 		this->m_last_pts = 0.0;
+		this->m_start_pts = 0.0;
 		this->m_frame_step = 0.04;
 		this->m_has_pts = false;
 		this->m_audio_next_pts = 0.0;
@@ -671,6 +711,39 @@ namespace jaketv
 			this->m_subtitles.clear( );
 		}
 
+		if ( player.m_video_on_demand.load( ) )
+		{
+			double duration = 0.0;
+			if ( this->m_format->duration != AV_NOPTS_VALUE && this->m_format->duration > 0 )
+				duration = static_cast< double >( this->m_format->duration ) / static_cast< double >( AV_TIME_BASE );
+			player.m_duration_seconds.store( duration );
+
+			const double requested = player.m_start_seconds.load( );
+			this->m_start_pts = 0.0;
+			if ( requested > 0.05 )
+			{
+				double target = requested;
+				if ( duration > 0.0 && target > duration - 1.0 )
+					target = std::max( 0.0, duration - 1.0 );
+
+				const std::int64_t timestamp = static_cast< std::int64_t >( target * static_cast< double >( AV_TIME_BASE ) );
+				if ( av_seek_frame( this->m_format, -1, timestamp, AVSEEK_FLAG_BACKWARD ) >= 0 )
+				{
+					avformat_flush( this->m_format );
+					this->m_start_pts = target;
+					player.m_position_seconds.store( target );
+				}
+				else
+				{
+					player.m_position_seconds.store( 0.0 );
+				}
+			}
+			else
+			{
+				player.m_position_seconds.store( 0.0 );
+			}
+		}
+
 		return true;
 	}
 
@@ -746,6 +819,9 @@ namespace jaketv
 		this->m_last_pts = pts;
 		this->m_has_pts = true;
 
+		if ( this->m_start_pts > 0.0 && pts + 0.001 < this->m_start_pts )
+			return true;
+
 		AVFrame* queued = nullptr;
 		if ( frame->format == AV_PIX_FMT_D3D11 )
 		{
@@ -771,13 +847,14 @@ namespace jaketv
 		if ( queued == nullptr )
 			return true;
 
+		const buffer_config_t config = buffer_config_for_mode( player.m_buffer_mode.load( ) );
 		{
 			std::unique_lock< std::mutex > lock( this->m_video_mutex );
 			while ( !player.m_stop_requested.load( ) )
 			{
 				if ( this->m_video_frames.empty( ) )
 					break;
-				if ( this->m_video_frames.size( ) < video_queue_max_frames && pts - this->m_video_frames.front( ).m_pts < video_queue_max_seconds )
+				if ( this->m_video_frames.size( ) < static_cast< std::size_t >( config.m_video_queue_max_frames ) && pts - this->m_video_frames.front( ).m_pts < config.m_video_queue_max_seconds )
 					break;
 
 				this->m_video_condition.wait_for( lock, std::chrono::milliseconds( 20 ) );
@@ -1066,6 +1143,16 @@ namespace jaketv
 
 	void c_player::open( const std::string& url )
 	{
+		this->open_internal( url, false, 0.0 );
+	}
+
+	void c_player::open_vod( const std::string& url, double start_seconds )
+	{
+		this->open_internal( url, true, start_seconds );
+	}
+
+	void c_player::open_internal( const std::string& url, bool vod, double start_seconds )
+	{
 		this->stop( );
 		if ( url.empty( ) )
 			return;
@@ -1088,6 +1175,11 @@ namespace jaketv
 		this->m_stat_width.store( 0 );
 		this->m_stat_height.store( 0 );
 		this->m_stat_fps_x100.store( 0 );
+		const double start = start_seconds > 0.0 ? start_seconds : 0.0;
+		this->m_video_on_demand.store( vod );
+		this->m_start_seconds.store( vod ? start : 0.0 );
+		this->m_duration_seconds.store( 0.0 );
+		this->m_position_seconds.store( vod ? start : 0.0 );
 		this->start( url );
 	}
 
@@ -1251,6 +1343,11 @@ namespace jaketv
 		this->m_hardware_decoding.store( enabled );
 	}
 
+	void c_player::set_buffer_mode( int mode )
+	{
+		this->m_buffer_mode.store( std::clamp( mode, 0, 2 ) );
+	}
+
 	void c_player::update( )
 	{
 		if ( !this->m_upload_pending )
@@ -1337,6 +1434,50 @@ namespace jaketv
 		this->m_upload_pending = false;
 	}
 
+	bool c_player::is_vod( ) const
+	{
+		return this->m_video_on_demand.load( );
+	}
+
+	double c_player::duration_seconds( ) const
+	{
+		return this->m_duration_seconds.load( );
+	}
+
+	double c_player::position_seconds( ) const
+	{
+		return this->m_position_seconds.load( );
+	}
+
+	bool c_player::seek( double seconds )
+	{
+		if ( !this->m_video_on_demand.load( ) )
+			return false;
+
+		std::string url{ };
+		{
+			std::lock_guard< std::mutex > lock( this->m_tracks_mutex );
+			url = this->m_url;
+		}
+		if ( url.empty( ) )
+			return false;
+
+		const double duration = this->m_duration_seconds.load( );
+		double target = seconds > 0.0 ? seconds : 0.0;
+		if ( duration > 0.0 )
+			target = std::clamp( target, 0.0, duration );
+
+		const e_playback_state current = this->m_state.load( );
+		const bool was_paused = this->m_paused.load( ) || current == e_playback_state::playback_state_paused;
+		this->m_start_seconds.store( target );
+		this->m_position_seconds.store( target );
+		this->stop( );
+		this->start( url );
+		if ( was_paused )
+			this->pause( );
+		return true;
+	}
+
 	e_playback_state c_player::state( ) const
 	{
 		return this->m_state.load( );
@@ -1376,6 +1517,11 @@ namespace jaketv
 	bool c_player::hardware_decoding( ) const
 	{
 		return this->m_hardware_decoding.load( );
+	}
+
+	int c_player::buffer_mode( ) const
+	{
+		return this->m_buffer_mode.load( );
 	}
 
 	player_stats_t c_player::stats( ) const
@@ -1449,6 +1595,8 @@ namespace jaketv
 			return;
 
 		const bool was_paused = this->m_paused.load( ) || current == e_playback_state::playback_state_paused;
+		if ( this->m_video_on_demand.load( ) )
+			this->m_start_seconds.store( this->m_position_seconds.load( ) );
 		this->stop( );
 		this->start( url );
 		if ( was_paused )
@@ -1474,6 +1622,8 @@ namespace jaketv
 			return;
 
 		const bool was_paused = this->m_paused.load( ) || current == e_playback_state::playback_state_paused;
+		if ( this->m_video_on_demand.load( ) )
+			this->m_start_seconds.store( this->m_position_seconds.load( ) );
 		this->stop( );
 		this->start( url );
 		if ( was_paused )
@@ -1486,6 +1636,7 @@ namespace jaketv
 			return;
 
 		playback_session_t& session = *this->m_session;
+		const bool vod = this->m_video_on_demand.load( );
 		int retry_attempt = 0;
 		bool reconnecting = false;
 
@@ -1502,6 +1653,7 @@ namespace jaketv
 			this->reset_audio_timeline( );
 			this->set_subtitle_text( std::string( ) );
 
+			const buffer_config_t config = buffer_config_for_mode( this->m_buffer_mode.load( ) );
 			if ( !session.open( *this, url ) )
 			{
 				const std::string open_error = session.m_open_error.empty( ) ? std::string( "Playback failed" ) : session.m_open_error;
@@ -1521,7 +1673,7 @@ namespace jaketv
 				this->set_reconnecting( open_error );
 				{
 					std::unique_lock< std::mutex > lock( this->m_control_mutex );
-					this->m_control_condition.wait_for( lock, std::chrono::milliseconds( reconnect_delay_ms( retry_attempt ) ), [ this ]
+					this->m_control_condition.wait_for( lock, std::chrono::milliseconds( reconnect_delay_ms( retry_attempt, config ) ), [ this ]
 					{
 						return this->m_stop_requested.load( );
 					} );
@@ -1553,6 +1705,7 @@ namespace jaketv
 			AVPacket* packet = av_packet_alloc( );
 			AVFrame* frame = av_frame_alloc( );
 			std::string read_error{ };
+			bool eof_reached = false;
 			if ( packet == nullptr || frame == nullptr )
 			{
 				read_error = "Out of memory";
@@ -1564,14 +1717,17 @@ namespace jaketv
 				this->m_last_video_ns.store( steady_now_ns( ) );
 				while ( !this->m_stop_requested.load( ) )
 				{
-					this->m_io_deadline_ns.store( steady_now_ns( ) + static_cast< std::int64_t >( stall_timeout_ms ) * 1000000 );
+					this->m_io_deadline_ns.store( steady_now_ns( ) + static_cast< std::int64_t >( config.m_stall_timeout_ms ) * 1000000 );
 					const int read_result = av_read_frame( session.m_format, packet );
 					if ( read_result < 0 )
 					{
 						if ( !this->m_stop_requested.load( ) )
 						{
 							if ( read_result == AVERROR_EOF )
+							{
+								eof_reached = true;
 								read_error = "Stream ended";
+							}
 							else if ( read_result == AVERROR_EXIT )
 								read_error = "Stream stalled";
 							else
@@ -1594,7 +1750,7 @@ namespace jaketv
 					if ( session.m_video_index >= 0 )
 					{
 						const std::int64_t last_video = this->m_last_video_ns.load( );
-						if ( last_video > 0 && now_ns - last_video > static_cast< std::int64_t >( stall_timeout_ms ) * 1000000 )
+						if ( last_video > 0 && now_ns - last_video > static_cast< std::int64_t >( config.m_stall_timeout_ms ) * 1000000 )
 						{
 							read_error = "Video stalled";
 							break;
@@ -1629,6 +1785,49 @@ namespace jaketv
 				av_frame_free( &frame );
 			this->m_io_deadline_ns.store( 0 );
 
+			if ( vod )
+			{
+				this->m_playback_done.store( true );
+				session.wake( );
+				this->m_control_condition.notify_all( );
+
+				if ( this->m_presentation_thread.joinable( ) )
+					this->m_presentation_thread.join( );
+				if ( this->m_audio_thread.joinable( ) )
+					this->m_audio_thread.join( );
+
+				this->m_started.store( false );
+				{
+					std::lock_guard< std::mutex > lock( this->m_audio_mutex );
+					this->m_audio_samples.clear( );
+					this->m_audio_pts_valid = false;
+					this->m_audio_trim_enabled = false;
+				}
+				session.clear_video_queue( );
+				session.close( );
+				if ( this->m_stop_requested.load( ) )
+					break;
+
+				if ( eof_reached )
+				{
+					const double duration = this->m_duration_seconds.load( );
+					double position = this->m_position_seconds.load( );
+					if ( duration > 0.0 && position < duration )
+						position = duration;
+					this->m_position_seconds.store( position );
+					{
+						std::lock_guard< std::mutex > lock( this->m_error_mutex );
+						this->m_error.clear( );
+					}
+					this->m_state.store( e_playback_state::playback_state_ended );
+					this->m_control_condition.notify_all( );
+					return;
+				}
+
+				this->set_error( read_error.empty( ) ? std::string( "Stream ended" ) : read_error );
+				return;
+			}
+
 			this->m_playback_done.store( true );
 			this->m_started.store( false );
 			{
@@ -1656,7 +1855,7 @@ namespace jaketv
 				retry_attempt = 0;
 			{
 				std::unique_lock< std::mutex > lock( this->m_control_mutex );
-				this->m_control_condition.wait_for( lock, std::chrono::milliseconds( reconnect_delay_ms( retry_attempt ) ), [ this ]
+				this->m_control_condition.wait_for( lock, std::chrono::milliseconds( reconnect_delay_ms( retry_attempt, config ) ), [ this ]
 				{
 					return this->m_stop_requested.load( );
 				} );
@@ -1721,6 +1920,9 @@ namespace jaketv
 
 	void c_player::update_audio_clock( double pts )
 	{
+		if ( this->m_video_on_demand.load( ) && pts >= 0.0 )
+			this->m_position_seconds.store( pts );
+
 		if ( !this->m_audio_clock_valid.load( ) )
 		{
 			this->begin_audio_clock( pts );
@@ -1824,7 +2026,8 @@ namespace jaketv
 	{
 		const bool has_video = session.m_video_index >= 0;
 		const bool has_audio_stream = session.m_audio_index >= 0;
-		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now( ) + std::chrono::milliseconds( video_prefill_timeout_ms );
+		const buffer_config_t config = buffer_config_for_mode( this->m_buffer_mode.load( ) );
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now( ) + std::chrono::milliseconds( config.m_video_prefill_timeout_ms );
 		start_pts = 0.0;
 
 		while ( !this->m_stop_requested.load( ) && !this->m_playback_done.load( ) )
@@ -1853,7 +2056,7 @@ namespace jaketv
 					video_size = session.m_video_frames.size( );
 					video_front_pts = session.m_video_frames.front( ).m_pts;
 					video_span = session.m_video_frames.back( ).m_pts - video_front_pts;
-					video_full = video_size >= video_queue_max_frames || video_span >= video_queue_max_seconds - 0.02;
+					video_full = video_size >= static_cast< std::size_t >( config.m_video_queue_max_frames ) || video_span >= config.m_video_queue_max_seconds - 0.02;
 				}
 			}
 
@@ -1891,7 +2094,7 @@ namespace jaketv
 					std::lock_guard< std::mutex > lock( this->m_audio_mutex );
 					audio_floats = this->m_audio_samples.size( );
 				}
-				audio_ready = audio_floats >= audio_prefill_samples;
+				audio_ready = audio_floats >= config.m_audio_prefill_samples;
 			}
 
 			const bool video_ready = !has_video || ( video_has && ( ( video_size >= 2 && video_span >= video_seconds ) || video_full ) );
@@ -1920,8 +2123,9 @@ namespace jaketv
 			return;
 
 		playback_session_t& session = *this->m_session;
+		const buffer_config_t config = buffer_config_for_mode( this->m_buffer_mode.load( ) );
 		double start_pts = 0.0;
-		this->wait_prefill( session, video_prefill_seconds, start_pts );
+		this->wait_prefill( session, static_cast< double >( config.m_video_prefill_ms ) / 1000.0, start_pts );
 		bool use_audio_clock = session.m_audio_index >= 0 && this->m_audio_ready.load( );
 		this->m_started.store( true );
 		this->m_control_condition.notify_all( );
@@ -1980,7 +2184,7 @@ namespace jaketv
 				}
 
 				const std::chrono::steady_clock::duration empty_duration = std::chrono::steady_clock::now( ) - empty_begin;
-				if ( !use_audio_clock && clock_started && empty_duration >= std::chrono::milliseconds( video_starve_reset_ms ) )
+				if ( !use_audio_clock && clock_started && empty_duration >= std::chrono::milliseconds( config.m_video_starve_reset_ms ) )
 					reset_clock = true;
 
 				frame = session.m_video_frames.front( ).m_frame;
@@ -2058,6 +2262,8 @@ namespace jaketv
 
 			session.update_subtitle( *this, pts );
 			session.publish_video( *this, frame );
+			if ( this->m_video_on_demand.load( ) )
+				this->m_position_seconds.store( pts );
 			av_frame_free( &frame );
 		}
 

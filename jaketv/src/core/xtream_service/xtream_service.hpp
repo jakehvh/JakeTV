@@ -24,6 +24,9 @@ namespace jaketv
 		void init( );
 		void login( const xtream::account_t& account );
 		void logout( );
+		void refresh_account_info( );
+		void request_vod_catalog( );
+		void request_series_catalog( );
 
 		e_login_state login_state( ) const;
 		const xtream::account_t& account( ) const;
@@ -33,9 +36,25 @@ namespace jaketv
 		const std::string& progress( ) const;
 		const std::vector< xtream::category_t >& live_categories( ) const;
 		const std::vector< xtream::live_stream_t >& live_streams( ) const;
+		const std::vector< xtream::category_t >& vod_categories( ) const;
+		const std::vector< xtream::vod_stream_t >& vod_streams( ) const;
+		const std::vector< xtream::category_t >& series_categories( ) const;
+		const std::vector< xtream::series_t >& series( ) const;
 		std::uint64_t downloaded( ) const;
 		std::uint64_t total( ) const;
+		std::uint64_t vod_downloaded( ) const;
+		std::uint64_t vod_total( ) const;
+		bool vod_loading( ) const;
+		bool vod_loaded( ) const;
+		const std::string& vod_error( ) const;
+		std::uint64_t series_downloaded( ) const;
+		std::uint64_t series_total( ) const;
+		bool series_loading( ) const;
+		bool series_loaded( ) const;
+		const std::string& series_error( ) const;
 		int session( ) const;
+		bool account_info_refreshing( ) const;
+		const std::string& account_info_error( ) const;
 
 	private:
 		struct transfer_state_t
@@ -54,9 +73,23 @@ namespace jaketv
 		xtream::server_info_t m_server_info{ };
 		std::vector< xtream::category_t > m_live_categories{ };
 		std::vector< xtream::live_stream_t > m_live_streams{ };
+		std::vector< xtream::category_t > m_vod_categories{ };
+		std::vector< xtream::vod_stream_t > m_vod_streams{ };
+		std::vector< xtream::category_t > m_series_categories{ };
+		std::vector< xtream::series_t > m_series_streams{ };
 		std::shared_ptr< transfer_state_t > m_transfer{ };
+		std::shared_ptr< transfer_state_t > m_vod_transfer{ };
+		std::shared_ptr< transfer_state_t > m_series_transfer{ };
 		std::string m_error;
 		std::string m_progress;
+		std::string m_vod_error{ };
+		std::string m_series_error{ };
+		std::string m_account_info_error{ };
+		std::atomic< bool > m_account_info_refreshing{ false };
+		std::atomic< bool > m_vod_loading{ false };
+		std::atomic< bool > m_vod_loaded{ false };
+		std::atomic< bool > m_series_loading{ false };
+		std::atomic< bool > m_series_loaded{ false };
 		int m_generation = 0;
 		int m_session = 0;
 	};

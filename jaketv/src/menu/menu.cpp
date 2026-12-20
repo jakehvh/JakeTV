@@ -4,14 +4,19 @@
 
 #include "menu.hpp"
 #include "guide.hpp"
+#include "movies.hpp"
 #include "player.hpp"
+#include "series.hpp"
 #include "../core/account_store/account_store.hpp"
 #include "../core/app_icon/app_icon.hpp"
+#include "../core/channel_prefs_store/channel_prefs_store.hpp"
 #include "../core/epg_cache/epg_cache.hpp"
 #include "../core/favorites_store/favorites_store.hpp"
 #include "../core/icon_cache/icon_cache.hpp"
 #include "../core/live_state_store/live_state_store.hpp"
 #include "../core/media_player/media_player.hpp"
+#include "../core/movie_progress_store/movie_progress_store.hpp"
+#include "../core/poster_cache/poster_cache.hpp"
 #include "../core/update_checker/update_checker.hpp"
 #include "win95/win95.hpp"
 #include "../core/xtream_service/xtream_service.hpp"
@@ -25,7 +30,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <string>
+#include <vector>
 
 namespace jaketv::menu
 {
@@ -60,12 +67,15 @@ namespace jaketv::menu
 			action_always_on_top,
 			action_shortcuts,
 			action_check_updates,
-			action_about
+			action_about,
+			action_account_info,
+			action_organizer
 		};
 
 		win95::menu_entry file_entries[] = {
 			{ "Account...", action_account },
 			{ "Switch Account...", action_switch_account },
+			{ "Account Info...", action_account_info },
 			{ "Import Playlist...", action_import_playlist },
 			{ nullptr },
 			{ "Log Out", action_log_out },
@@ -80,6 +90,9 @@ namespace jaketv::menu
 
 		win95::menu_entry view_entries[] = {
 			{ "Theme", action_theme },
+			{ nullptr },
+			{ "Organize Channels...", action_organizer },
+			{ nullptr },
 			{ "Panels", action_panels, true, true, true },
 			{ "Fullscreen", action_fullscreen, true, true, false }
 		};
@@ -172,6 +185,24 @@ namespace jaketv::menu
 			bool m_open = false;
 		};
 
+		struct organizer_dialog_t
+		{
+			bool m_open = false;
+			char m_search[ 128 ]{ };
+			char m_group[ 64 ]{ };
+			int m_selected_stream = 0;
+			int m_group_stream = 0;
+			int m_session = -1;
+			bool m_rows_dirty = true;
+			float m_scroll = 0.0f;
+			std::vector< const xtream::live_stream_t* > m_rows{ };
+		};
+
+		struct account_info_dialog_t
+		{
+			bool m_open = false;
+		};
+
 		account_dialog_t account_dialog;
 		accounts_dialog_t accounts_dialog;
 		import_dialog_t import_dialog;
@@ -179,6 +210,8 @@ namespace jaketv::menu
 		shortcuts_dialog_t shortcuts_dialog;
 		about_dialog_t about_dialog;
 		update_dialog_t update_dialog;
+		organizer_dialog_t organizer_dialog;
+		account_info_dialog_t account_info_dialog;
 
 		void close_all_dialogs( )
 		{
@@ -189,6 +222,8 @@ namespace jaketv::menu
 			shortcuts_dialog.m_open = false;
 			about_dialog.m_open = false;
 			update_dialog.m_open = false;
+			organizer_dialog.m_open = false;
+			account_info_dialog.m_open = false;
 		}
 
 		int default_port( const std::string& host, const std::string& scheme )
@@ -476,25 +511,12 @@ namespace jaketv::menu
 				win95::draw_sunken( dl, bar_a, bar_b );
 
 				const float block_h = 10.0f;
-				if ( total > 0 )
-				{
-					const float ratio = std::clamp( static_cast< float >( downloaded ) / static_cast< float >( total ), 0.0f, 1.0f );
-					const float fill_w = std::floor( ( inner_w - 6.0f ) * ratio );
-					if ( fill_w > 0.0f )
-						win95::px( dl, bar_a.x + 3.0f, bar_a.y + 4.0f, fill_w, block_h, win95::c_select );
-				}
-				else
-				{
-					const float block_w = 14.0f;
-					const float spacing = 3.0f;
-					const float speed = 70.0f;
-					const float offset = static_cast< float >( std::fmod( ImGui::GetTime( ) * speed, block_w + spacing ) );
-
-					dl->PushClipRect( ImVec2( bar_a.x + 3.0f, bar_a.y + 3.0f ), ImVec2( bar_b.x - 3.0f, bar_b.y - 3.0f ), true );
-					for ( float x = bar_a.x + 3.0f + offset - ( block_w + spacing ); x < bar_b.x - 3.0f; x += block_w + spacing )
-						win95::px( dl, std::floor( x ), bar_a.y + 4.0f, block_w, block_h, win95::c_select );
-					dl->PopClipRect( );
-				}
+				const double downloaded_mb = static_cast< double >( downloaded ) / ( 1024.0 * 1024.0 );
+				const double estimated_total_mb = downloaded_mb + 2.0;
+				const float ratio = total > 0 ? std::clamp( static_cast< float >( downloaded ) / static_cast< float >( total ), 0.0f, 1.0f ) : static_cast< float >( estimated_total_mb > 0.0 ? downloaded_mb / estimated_total_mb : 0.0 );
+				const float fill_w = std::floor( ( inner_w - 6.0f ) * ratio );
+				if ( fill_w > 0.0f )
+					win95::px( dl, bar_a.x + 3.0f, bar_a.y + 4.0f, fill_w, block_h, win95::c_select );
 			}
 		}
 
@@ -563,10 +585,19 @@ namespace jaketv::menu
 			settings.m_always_on_top = config.get_bool( "always_on_top", false );
 			settings.m_show_details = config.get_bool( "show_details", true );
 			settings.m_epg_multithreaded = config.get_bool( "epg_multithreaded", true );
+			settings.m_vod_multithreaded = config.get_bool( "vod_multithreaded", true );
 			settings.m_hardware_decoding = config.get_bool( "hardware_decoding", true );
+			settings.m_buffer_mode = std::clamp( config.get_int( "buffer_mode", 1 ), 0, 2 );
+			settings.m_channel_sort = std::clamp( config.get_int( "channel_sort", 0 ), 0, 4 );
+			settings.m_hide_duplicates = config.get_bool( "hide_duplicates", false );
+			settings.m_hide_duplicate_movies = config.get_bool( "hide_duplicate_movies", true );
+			settings.m_epg_time_offset_minutes = std::clamp( config.get_int( "epg_time_offset_minutes", 0 ), -720, 840 );
+			settings.m_clock_24h = config.get_bool( "clock_24h", false );
 			settings.m_volume = static_cast< float >( std::clamp( config.get_int( "volume", 80 ), 0, 100 ) ) / 100.0f;
 			settings.m_muted = config.get_bool( "muted", false );
 			settings.m_player_mode = std::clamp( config.get_int( "player_mode", 0 ), 0, 2 );
+			settings.m_window_width = std::clamp( config.get_int( "window_width", 800 ), 680, 16384 );
+			settings.m_window_height = std::clamp( config.get_int( "window_height", 600 ), 460, 16384 );
 			parse_hex_color( config.get_string( "accent_color" ), settings.m_accent_col );
 			settings.m_theme_dirty = true;
 		}
@@ -606,6 +637,26 @@ namespace jaketv::menu
 		{
 			close_all_dialogs( );
 			settings_dialog.m_open = true;
+		}
+
+		void open_organizer_dialog( )
+		{
+			close_all_dialogs( );
+			organizer_dialog.m_open = true;
+			organizer_dialog.m_search[ 0 ] = '\0';
+			organizer_dialog.m_group[ 0 ] = '\0';
+			organizer_dialog.m_group_stream = 0;
+			organizer_dialog.m_rows_dirty = true;
+			organizer_dialog.m_scroll = 0.0f;
+			organizer_dialog.m_session = -1;
+			organizer_dialog.m_selected_stream = guide::selected_stream_id( );
+		}
+
+		void open_account_info_dialog( )
+		{
+			close_all_dialogs( );
+			account_info_dialog.m_open = true;
+			xtream_service.refresh_account_info( );
 		}
 
 		void open_shortcuts_dialog( )
@@ -773,6 +824,8 @@ namespace jaketv::menu
 			{
 				favorites_store.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
 				live_state_store.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
+				channel_prefs_store.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
+				movie_progress_store.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
 				epg_cache.remove_account( profiles[ accounts_dialog.m_selected ].m_account );
 				account_store.remove( accounts_dialog.m_selected );
 				const int new_count = static_cast< int >( account_store.profiles( ).size( ) );
@@ -1060,6 +1113,36 @@ namespace jaketv::menu
 			end_dialog( );
 		}
 
+		const char* buffer_mode_label( int mode )
+		{
+			if ( mode == 0 )
+				return "Low latency";
+			if ( mode == 1 )
+				return "Balanced";
+
+			return "Stable";
+		}
+
+		const char* channel_sort_label( int mode )
+		{
+			if ( mode == 1 )
+				return "Name A-Z";
+			if ( mode == 2 )
+				return "Name Z-A";
+			if ( mode == 3 )
+				return "Channel number";
+			if ( mode == 4 )
+				return "Category";
+
+			return "Default";
+		}
+
+		void format_time_offset_minutes( int minutes, char* buffer, std::size_t size )
+		{
+			const int absolute = minutes < 0 ? -minutes : minutes;
+			std::snprintf( buffer, size, "%c%d:%02d", minutes < 0 ? '-' : '+', absolute / 60, absolute % 60 );
+		}
+
 		void render_settings_dialog( )
 		{
 			if ( !settings_dialog.m_open )
@@ -1069,8 +1152,8 @@ namespace jaketv::menu
 			const float padding = 12.0f;
 			const float theme_btn_h = 23.0f;
 			const float check_h = std::max( 13.0f, lh ) + 4.0f;
-			const float dlg_w = 340.0f;
-			const float dlg_h = 28.0f + padding + theme_btn_h + 6.0f + lh + 10.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + check_h + 16.0f + 23.0f + padding;
+			const float dlg_w = 360.0f;
+			const float dlg_h = 28.0f + padding + theme_btn_h + 6.0f + lh + 10.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + theme_btn_h + 6.0f + theme_btn_h + 6.0f + check_h + 4.0f + check_h + 4.0f + check_h + 4.0f + theme_btn_h + 6.0f + 16.0f + 23.0f + padding;
 			ImVec2 wp{ };
 			ImVec2 ws{ };
 			begin_dialog( "##settings_dialog", "Settings", ImVec2( dlg_w, dlg_h ), wp, ws );
@@ -1118,11 +1201,91 @@ namespace jaketv::menu
 			y += check_h + 4.0f;
 
 			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::checkbox( "Multithreaded VOD loading", &settings.m_vod_multithreaded ) )
+				save_settings( );
+			y += check_h + 4.0f;
+
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
 			if ( win95::checkbox( "Hardware decoding (D3D11VA)", &settings.m_hardware_decoding ) )
 			{
 				media_player.set_hardware_decoding( settings.m_hardware_decoding );
 				save_settings( );
 			}
+			y += check_h + 4.0f;
+
+			char buffer_buf[ 64 ]{ };
+			std::snprintf( buffer_buf, sizeof( buffer_buf ), "Buffer mode: %s", buffer_mode_label( settings.m_buffer_mode ) );
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::button( buffer_buf, ImVec2( content_w, theme_btn_h ) ) )
+			{
+				settings.m_buffer_mode = ( settings.m_buffer_mode + 1 ) % 3;
+				media_player.set_buffer_mode( settings.m_buffer_mode );
+				save_settings( );
+			}
+			y += theme_btn_h + 6.0f;
+
+			char sort_buf[ 64 ]{ };
+			std::snprintf( sort_buf, sizeof( sort_buf ), "Channel sort: %s", channel_sort_label( settings.m_channel_sort ) );
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::button( sort_buf, ImVec2( content_w, theme_btn_h ) ) )
+			{
+				settings.m_channel_sort = ( settings.m_channel_sort + 1 ) % 5;
+				guide::mark_view_dirty( );
+				save_settings( );
+			}
+			y += theme_btn_h + 6.0f;
+
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::checkbox( "Hide duplicate channels", &settings.m_hide_duplicates ) )
+			{
+				guide::mark_view_dirty( );
+				save_settings( );
+			}
+			y += check_h + 4.0f;
+
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::checkbox( "Hide duplicate movies", &settings.m_hide_duplicate_movies ) )
+			{
+				movies::mark_view_dirty( );
+				save_settings( );
+			}
+			y += check_h + 4.0f;
+
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			if ( win95::checkbox( "Use 24-hour clock", &settings.m_clock_24h ) )
+				save_settings( );
+			y += check_h + 4.0f;
+
+			char offset_buf[ 32 ]{ };
+			format_time_offset_minutes( settings.m_epg_time_offset_minutes, offset_buf, sizeof( offset_buf ) );
+			const float offset_btn_w = 24.0f;
+			const float offset_value_w = 64.0f;
+			const float plus_x = wp.x + ws.x - padding - offset_btn_w;
+			const float minus_x = plus_x - 6.0f - offset_btn_w;
+			const float value_x = minus_x - 6.0f - offset_value_w;
+
+			dl->AddText( ImVec2( left, std::floor( y + ( theme_btn_h - lh ) * 0.5f ) ), win95::c_text, "EPG time offset" );
+			dl->AddRectFilled( ImVec2( value_x, y ), ImVec2( value_x + offset_value_w, y + theme_btn_h ), win95::c_field_bg );
+			win95::draw_sunken( dl, ImVec2( value_x, y ), ImVec2( value_x + offset_value_w, y + theme_btn_h ) );
+			const ImVec2 offset_size = ImGui::CalcTextSize( offset_buf );
+			dl->AddText( ImVec2( std::floor( value_x + ( offset_value_w - offset_size.x ) * 0.5f ), std::floor( y + ( theme_btn_h - offset_size.y ) * 0.5f ) ), win95::c_text, offset_buf );
+
+			ImGui::SetCursorScreenPos( ImVec2( minus_x, y ) );
+			if ( win95::button( "-", ImVec2( offset_btn_w, theme_btn_h ) ) )
+			{
+				settings.m_epg_time_offset_minutes = std::clamp( settings.m_epg_time_offset_minutes - 30, -720, 840 );
+				guide::sync_epg_offset( static_cast< std::int64_t >( settings.m_epg_time_offset_minutes ) * 60 );
+				save_settings( );
+			}
+
+			ImGui::SetCursorScreenPos( ImVec2( plus_x, y ) );
+			if ( win95::button( "+", ImVec2( offset_btn_w, theme_btn_h ) ) )
+			{
+				settings.m_epg_time_offset_minutes = std::clamp( settings.m_epg_time_offset_minutes + 30, -720, 840 );
+				guide::sync_epg_offset( static_cast< std::int64_t >( settings.m_epg_time_offset_minutes ) * 60 );
+				save_settings( );
+			}
+			y += theme_btn_h + 6.0f;
 
 			const float btn_h = 23.0f;
 			const float close_w = 76.0f;
@@ -1195,6 +1358,434 @@ namespace jaketv::menu
 			ImGui::PushStyleColor( ImGuiCol_Text, col.Value );
 			ImGui::RenderTextEllipsis( dl, pos, pos_max, pos_max.x, text, nullptr, nullptr );
 			ImGui::PopStyleColor( );
+		}
+
+		bool text_contains_ci( const std::string& text, const std::string& query )
+		{
+			if ( query.empty( ) )
+				return true;
+			if ( query.size( ) > text.size( ) )
+				return false;
+
+			for ( std::size_t i = 0; i + query.size( ) <= text.size( ); i++ )
+			{
+				bool matches = true;
+				for ( std::size_t j = 0; j < query.size( ); j++ )
+				{
+					char left = text[ i + j ];
+					char right = query[ j ];
+					if ( left >= 'A' && left <= 'Z' )
+						left = static_cast< char >( left - 'A' + 'a' );
+					if ( right >= 'A' && right <= 'Z' )
+						right = static_cast< char >( right - 'A' + 'a' );
+					if ( left != right )
+					{
+						matches = false;
+						break;
+					}
+				}
+				if ( matches )
+					return true;
+			}
+
+			return false;
+		}
+
+		void render_organizer_dialog( )
+		{
+			if ( !organizer_dialog.m_open )
+				return;
+
+			if ( xtream_service.login_state( ) != e_login_state::login_state_logged_in )
+			{
+				organizer_dialog.m_open = false;
+				return;
+			}
+
+			const int session = xtream_service.session( );
+			if ( organizer_dialog.m_session != session )
+			{
+				organizer_dialog.m_session = session;
+				organizer_dialog.m_rows.clear( );
+				organizer_dialog.m_selected_stream = 0;
+				organizer_dialog.m_group_stream = 0;
+				organizer_dialog.m_group[ 0 ] = '\0';
+				organizer_dialog.m_scroll = 0.0f;
+				organizer_dialog.m_rows_dirty = true;
+			}
+
+			const std::vector< xtream::live_stream_t >& all_streams = xtream_service.live_streams( );
+			if ( organizer_dialog.m_rows_dirty )
+			{
+				organizer_dialog.m_rows.clear( );
+				std::string query( organizer_dialog.m_search );
+				for ( char& c : query )
+				{
+					if ( c >= 'A' && c <= 'Z' )
+						c = static_cast< char >( c - 'A' + 'a' );
+				}
+
+				for ( const xtream::live_stream_t& stream : all_streams )
+				{
+					if ( !text_contains_ci( stream.m_name, query ) && !text_contains_ci( std::to_string( stream.m_num ), query ) )
+						continue;
+					organizer_dialog.m_rows.push_back( &stream );
+				}
+				organizer_dialog.m_rows_dirty = false;
+			}
+
+			bool selection_visible = false;
+			for ( const xtream::live_stream_t* stream : organizer_dialog.m_rows )
+			{
+				if ( stream->m_stream_id == organizer_dialog.m_selected_stream )
+				{
+					selection_visible = true;
+					break;
+				}
+			}
+			if ( !selection_visible )
+				organizer_dialog.m_selected_stream = organizer_dialog.m_rows.empty( ) ? 0 : organizer_dialog.m_rows.front( )->m_stream_id;
+
+			const xtream::live_stream_t* selected_channel = nullptr;
+			for ( const xtream::live_stream_t& stream : all_streams )
+			{
+				if ( stream.m_stream_id == organizer_dialog.m_selected_stream )
+				{
+					selected_channel = &stream;
+					break;
+				}
+			}
+
+			const xtream::account_t account = xtream_service.account( );
+			const channel_profile_prefs_t& prefs = channel_prefs_store.prefs( account );
+			const int selected_id = selected_channel != nullptr ? selected_channel->m_stream_id : 0;
+
+			if ( organizer_dialog.m_group_stream != selected_id )
+			{
+				organizer_dialog.m_group_stream = selected_id;
+				const auto group_it = prefs.m_groups.find( selected_id );
+				std::snprintf( organizer_dialog.m_group, sizeof( organizer_dialog.m_group ), "%s", group_it != prefs.m_groups.end( ) ? group_it->second.c_str( ) : "" );
+			}
+
+			ImGuiIO& io = ImGui::GetIO( );
+			const float lh = ImGui::GetTextLineHeight( );
+			const float padding = 12.0f;
+			ImVec2 wp{ };
+			ImVec2 ws{ };
+			begin_dialog( "##organizer_dialog", "Channel Organizer", ImVec2( 540.0f, 428.0f ), wp, ws );
+
+			ImDrawList* dl = ImGui::GetWindowDrawList( );
+			const float left = wp.x + padding;
+			const float content_w = ws.x - padding * 2.0f;
+			float y = wp.y + 30.0f;
+
+			const float search_h = 22.0f;
+			const float clear_w = 48.0f;
+			const float search_w = content_w - clear_w - 6.0f;
+			ImGui::SetCursorScreenPos( ImVec2( left, y ) );
+			ImGui::SetNextItemWidth( search_w );
+			ImGui::PushStyleColor( ImGuiCol_FrameBg, win95::c_field_bg.Value );
+			ImGui::PushStyleColor( ImGuiCol_FrameBgHovered, win95::c_field_bg.Value );
+			ImGui::PushStyleColor( ImGuiCol_FrameBgActive, win95::c_field_bg.Value );
+			ImGui::PushStyleColor( ImGuiCol_Text, win95::c_text.Value );
+			const bool search_changed = ImGui::InputTextWithHint( "##organizer_search", "Search channels...", organizer_dialog.m_search, sizeof( organizer_dialog.m_search ) );
+			ImGui::PopStyleColor( 4 );
+			win95::draw_sunken( dl, ImGui::GetItemRectMin( ), ImGui::GetItemRectMax( ) );
+			if ( search_changed )
+			{
+				organizer_dialog.m_rows_dirty = true;
+				organizer_dialog.m_scroll = 0.0f;
+			}
+
+			ImGui::SetCursorScreenPos( ImVec2( left + search_w + 6.0f, y + 0.5f ) );
+			if ( win95::button( "Clear##organizer_search_clear", ImVec2( clear_w, 21.0f ) ) )
+			{
+				organizer_dialog.m_search[ 0 ] = '\0';
+				organizer_dialog.m_rows_dirty = true;
+				organizer_dialog.m_scroll = 0.0f;
+			}
+			y += search_h + 8.0f;
+
+			const float list_h = 236.0f;
+			const ImVec2 list_a( left, y );
+			const ImVec2 list_b( left + content_w, y + list_h );
+			dl->AddRectFilled( list_a, list_b, win95::c_field_bg );
+			win95::draw_sunken( dl, list_a, list_b );
+
+			const int row_count = static_cast< int >( organizer_dialog.m_rows.size( ) );
+			const float row_h = 22.0f;
+			const float inner_h = list_h - 4.0f;
+			const float content_h = static_cast< float >( row_count ) * row_h;
+			const float max_scroll = std::max( 0.0f, content_h - inner_h );
+			const float scrollbar_w = max_scroll > 0.0f ? 12.0f : 0.0f;
+			if ( ImGui::IsMouseHoveringRect( list_a, list_b, false ) && io.MouseWheel != 0.0f )
+				organizer_dialog.m_scroll -= io.MouseWheel * row_h * 3.0f;
+			organizer_dialog.m_scroll = std::clamp( organizer_dialog.m_scroll, 0.0f, max_scroll );
+
+			if ( row_count == 0 )
+			{
+				const char* empty_text = "No channels match your search";
+				const ImVec2 text_size = ImGui::CalcTextSize( empty_text );
+				dl->AddText( ImVec2( std::floor( list_a.x + ( content_w - text_size.x ) * 0.5f ), std::floor( list_a.y + ( list_h - text_size.y ) * 0.5f ) ), win95::c_disabled, empty_text );
+			}
+			else
+			{
+				const float inner_top = list_a.y + 2.0f;
+				const ImVec2 clip_a( list_a.x + 2.0f, inner_top );
+				const ImVec2 clip_b( list_b.x - 2.0f - scrollbar_w, list_b.y - 2.0f );
+				dl->PushClipRect( clip_a, clip_b, true );
+				const int first = std::max( 0, static_cast< int >( std::floor( organizer_dialog.m_scroll / row_h ) ) );
+				const int last = std::min( row_count - 1, static_cast< int >( std::ceil( ( organizer_dialog.m_scroll + inner_h ) / row_h ) ) );
+				for ( int i = first; i <= last; i++ )
+				{
+					const xtream::live_stream_t& stream = *organizer_dialog.m_rows[ i ];
+					const ImVec2 ra( list_a.x + 2.0f, inner_top + static_cast< float >( i ) * row_h - organizer_dialog.m_scroll );
+					const ImVec2 rb( clip_b.x, ra.y + row_h );
+					const float hit_top = std::max( ra.y, clip_a.y );
+					const float hit_bottom = std::min( rb.y, clip_b.y );
+					if ( hit_bottom <= hit_top )
+						continue;
+
+					ImGui::SetCursorScreenPos( ImVec2( ra.x, hit_top ) );
+					ImGui::PushID( stream.m_stream_id );
+					const bool clicked = ImGui::InvisibleButton( "##organizer_row", ImVec2( rb.x - ra.x, hit_bottom - hit_top ) );
+					const bool hovered = ImGui::IsItemHovered( );
+					ImGui::PopID( );
+					if ( clicked )
+						organizer_dialog.m_selected_stream = stream.m_stream_id;
+
+					const bool selected = stream.m_stream_id == organizer_dialog.m_selected_stream;
+					const bool hidden = prefs.m_hidden.find( stream.m_stream_id ) != prefs.m_hidden.end( );
+					const bool pinned = std::find( prefs.m_pinned.begin( ), prefs.m_pinned.end( ), stream.m_stream_id ) != prefs.m_pinned.end( );
+					const ImColor bg = selected ? win95::c_select : ( hovered ? win95::c_face : win95::c_field_bg );
+					const ImColor fg = selected ? win95::c_select_text : ( hidden ? win95::c_disabled : win95::c_text );
+					dl->AddRectFilled( ra, rb, bg );
+					const float mid_y = std::floor( ra.y + ( row_h - lh ) * 0.5f );
+					if ( hidden )
+						dl->AddText( ImVec2( ra.x + 4.0f, mid_y ), selected ? win95::c_select_text : win95::c_disabled, "H" );
+					if ( pinned )
+						dl->AddText( ImVec2( ra.x + 16.0f, mid_y ), selected ? win95::c_select_text : win95::c_select, "P" );
+
+					std::string label( stream.m_name );
+					const auto group_it = prefs.m_groups.find( stream.m_stream_id );
+					if ( group_it != prefs.m_groups.end( ) )
+						label += "  [" + group_it->second + "]";
+					add_clipped_text( dl, ImVec2( ra.x + 30.0f, mid_y ), fg, label.c_str( ), ( clip_b.x - 4.0f ) - ( ra.x + 30.0f ) );
+				}
+				dl->PopClipRect( );
+
+				if ( max_scroll > 0.0f )
+				{
+					const float track_x = list_b.x - 12.0f;
+					const ImVec2 track_a( track_x, list_a.y + 2.0f );
+					const ImVec2 track_b( track_x + 8.0f, list_b.y - 2.0f );
+					dl->AddRectFilled( track_a, track_b, win95::c_face );
+					win95::draw_sunken( dl, track_a, track_b );
+					const float ratio = inner_h / content_h;
+					const float thumb_h = std::max( 14.0f, inner_h * ratio );
+					const float thumb_y = list_a.y + 2.0f + ( inner_h - thumb_h ) * ( organizer_dialog.m_scroll / max_scroll );
+					const ImVec2 thumb_a( track_x + 1.0f, thumb_y );
+					const ImVec2 thumb_b( track_x + 7.0f, thumb_y + thumb_h );
+					dl->AddRectFilled( thumb_a, thumb_b, win95::c_light );
+					win95::draw_raised( dl, thumb_a, thumb_b );
+				}
+			}
+			y = list_b.y + 10.0f;
+
+			const float btn_h = 23.0f;
+			const float gap = 6.0f;
+			float x = left;
+			const bool hidden = selected_id > 0 && prefs.m_hidden.find( selected_id ) != prefs.m_hidden.end( );
+			const bool pinned = selected_id > 0 && std::find( prefs.m_pinned.begin( ), prefs.m_pinned.end( ), selected_id ) != prefs.m_pinned.end( );
+
+			ImGui::SetCursorScreenPos( ImVec2( x, y ) );
+			if ( win95::button( hidden ? "Unhide" : "Hide", ImVec2( 70.0f, btn_h ) ) && selected_id > 0 )
+			{
+				channel_prefs_store.toggle_hidden( account, selected_id );
+				guide::refresh_organization( );
+			}
+			x += 70.0f + gap;
+
+			ImGui::SetCursorScreenPos( ImVec2( x, y ) );
+			if ( win95::button( pinned ? "Unpin" : "Pin", ImVec2( 70.0f, btn_h ) ) && selected_id > 0 )
+			{
+				channel_prefs_store.toggle_pinned( account, selected_id );
+				guide::refresh_organization( );
+			}
+			x += 70.0f + gap;
+
+			ImGui::SetCursorScreenPos( ImVec2( x, y ) );
+			if ( win95::button( "Up", ImVec2( 44.0f, btn_h ) ) && pinned )
+			{
+				channel_prefs_store.move_pinned( account, selected_id, -1 );
+				guide::refresh_organization( );
+			}
+			x += 44.0f + gap;
+
+			ImGui::SetCursorScreenPos( ImVec2( x, y ) );
+			if ( win95::button( "Down", ImVec2( 54.0f, btn_h ) ) && pinned )
+			{
+				channel_prefs_store.move_pinned( account, selected_id, 1 );
+				guide::refresh_organization( );
+			}
+			y += btn_h + 8.0f;
+
+			const float group_label_w = ImGui::CalcTextSize( "Group" ).x;
+			const float group_field_x = left + group_label_w + 8.0f;
+			const float set_w = 46.0f;
+			const float clear_group_w = 56.0f;
+			const float group_field_w = content_w - group_label_w - 8.0f - 6.0f - set_w - 6.0f - clear_group_w;
+			dl->AddText( ImVec2( left, std::floor( y + ( btn_h - lh ) * 0.5f ) ), win95::c_text, "Group" );
+			ImGui::SetCursorScreenPos( ImVec2( group_field_x, y ) );
+			ImGui::SetNextItemWidth( group_field_w );
+			ImGui::PushStyleColor( ImGuiCol_FrameBg, win95::c_field_bg.Value );
+			ImGui::PushStyleColor( ImGuiCol_FrameBgHovered, win95::c_field_bg.Value );
+			ImGui::PushStyleColor( ImGuiCol_FrameBgActive, win95::c_field_bg.Value );
+			ImGui::PushStyleColor( ImGuiCol_Text, win95::c_text.Value );
+			ImGui::InputTextWithHint( "##organizer_group", "Custom group", organizer_dialog.m_group, sizeof( organizer_dialog.m_group ) );
+			ImGui::PopStyleColor( 4 );
+			win95::draw_sunken( dl, ImGui::GetItemRectMin( ), ImGui::GetItemRectMax( ) );
+
+			ImGui::SetCursorScreenPos( ImVec2( group_field_x + group_field_w + 6.0f, y ) );
+			if ( win95::button( "Set", ImVec2( set_w, btn_h ) ) && selected_id > 0 )
+			{
+				channel_prefs_store.set_group( account, selected_id, organizer_dialog.m_group );
+				organizer_dialog.m_group_stream = 0;
+				guide::refresh_organization( );
+			}
+
+			ImGui::SetCursorScreenPos( ImVec2( group_field_x + group_field_w + 6.0f + set_w + 6.0f, y ) );
+			if ( win95::button( "Clear##organizer_group_clear", ImVec2( clear_group_w, btn_h ) ) && selected_id > 0 )
+			{
+				channel_prefs_store.set_group( account, selected_id, std::string( ) );
+				organizer_dialog.m_group[ 0 ] = '\0';
+				organizer_dialog.m_group_stream = 0;
+				guide::refresh_organization( );
+			}
+
+			const float close_w = 76.0f;
+			ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w, wp.y + ws.y - padding - btn_h ) );
+			if ( win95::button( "Close", ImVec2( close_w, btn_h ) ) )
+				organizer_dialog.m_open = false;
+
+			end_dialog( );
+		}
+
+		void format_clock_text( std::int64_t seconds, char* buffer, std::size_t size )
+		{
+			const std::time_t value = static_cast< std::time_t >( seconds );
+			std::tm tm{ };
+			localtime_s( &tm, &value );
+			if ( settings.m_clock_24h )
+				std::snprintf( buffer, size, "%02d:%02d", tm.tm_hour, tm.tm_min );
+			else
+			{
+				int hour = tm.tm_hour % 12;
+				if ( hour == 0 )
+					hour = 12;
+				std::snprintf( buffer, size, "%d:%02d %s", hour, tm.tm_min, tm.tm_hour >= 12 ? "PM" : "AM" );
+			}
+		}
+
+		std::string format_date_time_text( std::int64_t seconds )
+		{
+			const std::time_t value = static_cast< std::time_t >( seconds );
+			std::tm tm{ };
+			localtime_s( &tm, &value );
+			char time_buf[ 32 ]{ };
+			format_clock_text( seconds, time_buf, sizeof( time_buf ) );
+			char buffer[ 64 ]{ };
+			std::snprintf( buffer, sizeof( buffer ), "%04d-%02d-%02d %s", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, time_buf );
+			return std::string( buffer );
+		}
+
+		std::string format_expiry_text( const std::string& exp_date )
+		{
+			if ( exp_date.empty( ) )
+				return std::string( "Unknown" );
+			if ( exp_date == "0" || exp_date == "null" )
+				return std::string( "Unlimited" );
+
+			char* end = nullptr;
+			const long long timestamp = std::strtoll( exp_date.c_str( ), &end, 10 );
+			if ( end == exp_date.c_str( ) || timestamp <= 0 )
+				return exp_date;
+
+			std::string result = format_date_time_text( static_cast< std::int64_t >( timestamp ) );
+			if ( timestamp < static_cast< long long >( std::time( nullptr ) ) )
+				result += " (expired)";
+			return result;
+		}
+
+		void render_account_info_dialog( )
+		{
+			if ( !account_info_dialog.m_open )
+				return;
+
+			if ( xtream_service.login_state( ) != e_login_state::login_state_logged_in )
+			{
+				account_info_dialog.m_open = false;
+				return;
+			}
+
+			const float lh = ImGui::GetTextLineHeight( );
+			const float padding = 12.0f;
+			ImVec2 wp{ };
+			ImVec2 ws{ };
+			begin_dialog( "##account_info_dialog", "Account & Server Info", ImVec2( 480.0f, 340.0f ), wp, ws );
+
+			ImDrawList* dl = ImGui::GetWindowDrawList( );
+			const float left = wp.x + padding;
+			const float content_w = ws.x - padding * 2.0f;
+			float y = wp.y + 30.0f;
+			const xtream::account_t& account = xtream_service.account( );
+			const xtream::user_info_t& info = xtream_service.user_info( );
+			const xtream::server_info_t& server = xtream_service.server_info( );
+			const float label_w = 142.0f;
+
+			const auto row = [ & ]( const char* label, const std::string& value, ImColor color )
+			{
+				dl->AddText( ImVec2( left, y ), win95::c_disabled, label );
+				add_clipped_text( dl, ImVec2( left + label_w, y ), color, value.c_str( ), content_w - label_w );
+				y += lh + 4.0f;
+			};
+
+			std::string status = info.m_status.empty( ) ? std::string( "Unknown" ) : info.m_status;
+			if ( info.m_is_trial )
+				status += " (Trial)";
+
+			row( "Connection", "Connected", win95::c_text );
+			row( "Account status", status, win95::c_text );
+			row( "Username", info.m_username.empty( ) ? account.m_username : info.m_username, win95::c_text );
+			row( "Expires", format_expiry_text( info.m_exp_date ), win95::c_text );
+			row( "Max connections", info.m_max_connections > 0 ? std::to_string( info.m_max_connections ) : std::string( "Unknown" ), win95::c_text );
+			row( "Active connections", info.m_has_active_connections ? std::to_string( info.m_active_connections ) : std::string( "Unknown" ), win95::c_text );
+
+			std::string server_text = account.m_host;
+			if ( account.m_port > 0 )
+				server_text += ":" + std::to_string( account.m_port );
+			row( "Server", server_text, win95::c_text );
+			row( "Protocol", server.m_server_protocol.empty( ) ? ( account.m_scheme.empty( ) ? std::string( "Unknown" ) : account.m_scheme ) : server.m_server_protocol, win95::c_text );
+			row( "Timezone", server.m_timezone.empty( ) ? std::string( "Unknown" ) : server.m_timezone, win95::c_text );
+			row( "Server time", server.m_timestamp_now > 0 ? format_date_time_text( server.m_timestamp_now ) : std::string( "Unknown" ), win95::c_text );
+
+			if ( xtream_service.account_info_refreshing( ) )
+				dl->AddText( ImVec2( left, y + 4.0f ), win95::c_disabled, "Refreshing account info..." );
+			else if ( !xtream_service.account_info_error( ).empty( ) )
+				add_clipped_text( dl, ImVec2( left, y + 4.0f ), ImColor( 220, 90, 90, 255 ), xtream_service.account_info_error( ).c_str( ), content_w );
+
+			const float btn_h = 23.0f;
+			const float close_w = 76.0f;
+			const float refresh_w = 76.0f;
+			const float btn_y = wp.y + ws.y - padding - btn_h;
+			ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w, btn_y ) );
+			if ( win95::button( "Close", ImVec2( close_w, btn_h ) ) )
+				account_info_dialog.m_open = false;
+			ImGui::SetCursorScreenPos( ImVec2( wp.x + ws.x - padding - close_w - 8.0f - refresh_w, btn_y ) );
+			if ( win95::button( "Refresh", ImVec2( refresh_w, btn_h ) ) )
+				xtream_service.refresh_account_info( );
+
+			end_dialog( );
 		}
 
 		void render_update_dialog( )
@@ -1427,8 +2018,10 @@ namespace jaketv::menu
 			const bool can_play = player_open || has_selection || has_streams;
 
 			set_menu_enabled( file_entries, IM_ARRAYSIZE( file_entries ), action_log_out, logged_in );
+			set_menu_enabled( file_entries, IM_ARRAYSIZE( file_entries ), action_account_info, logged_in );
 			set_menu_enabled( edit_entries, IM_ARRAYSIZE( edit_entries ), action_copy_stream_url, can_copy_url );
 			set_menu_enabled( edit_entries, IM_ARRAYSIZE( edit_entries ), action_find, logged_in );
+			set_menu_enabled( view_entries, IM_ARRAYSIZE( view_entries ), action_organizer, logged_in );
 
 			std::snprintf( theme_label, sizeof( theme_label ), "Theme: %s", theme_preference_label( settings.m_theme_preference ) );
 			win95::menu_entry* theme_entry = find_menu_entry( view_entries, IM_ARRAYSIZE( view_entries ), action_theme );
@@ -1482,26 +2075,14 @@ namespace jaketv::menu
 			if ( current_id <= 0 )
 				current_id = guide::selected_stream_id( );
 
-			int index = -1;
-			for ( int i = 0; i < static_cast< int >( streams.size( ) ); i++ )
-			{
-				if ( streams[ i ].m_stream_id == current_id )
-				{
-					index = i;
-					break;
-				}
-			}
-
-			const int count = static_cast< int >( streams.size( ) );
-			int next = 0;
-			if ( index < 0 )
-				next = delta < 0 ? count - 1 : 0;
-			else
-				next = ( index + delta + count ) % count;
+			const int next_id = guide::step_channel( current_id, delta );
+			const xtream::live_stream_t* next_stream = find_stream_by_id( next_id );
+			if ( next_stream == nullptr )
+				return;
 
 			settings.m_tab = 0;
-			guide::select_stream( streams[ next ].m_stream_id );
-			player::open( streams[ next ] );
+			guide::select_stream( next_id );
+			player::open( *next_stream );
 		}
 
 		void handle_action( int action )
@@ -1528,6 +2109,10 @@ namespace jaketv::menu
 			{
 				epg_cache.flush( );
 				player::reset( );
+				movies::reset( );
+				series::reset( );
+				organizer_dialog.m_open = false;
+				account_info_dialog.m_open = false;
 				xtream_service.logout( );
 				return;
 			}
@@ -1540,16 +2125,24 @@ namespace jaketv::menu
 
 			if ( action == action_copy_stream_url )
 			{
-				int stream_id = player::is_open( ) ? player::current_stream_id( ) : 0;
-				if ( stream_id <= 0 )
-					stream_id = guide::selected_stream_id( );
-				if ( stream_id > 0 )
+				std::string url{ };
+				if ( player::is_open( ) )
+					url = player::current_stream_url( );
+				if ( url.empty( ) && settings.m_tab == 1 )
+					url = movies::selected_url( );
+				if ( url.empty( ) && settings.m_tab == 2 )
+					url = series::selected_url( );
+				if ( url.empty( ) )
 				{
-					const xtream::c_client client( xtream_service.account( ) );
-					const std::string url = client.live_url( stream_id );
-					if ( !url.empty( ) )
-						ImGui::SetClipboardText( url.c_str( ) );
+					const int stream_id = guide::selected_stream_id( );
+					if ( stream_id > 0 )
+					{
+						const xtream::c_client client( xtream_service.account( ) );
+						url = client.live_url( stream_id );
+					}
 				}
+				if ( !url.empty( ) )
+					ImGui::SetClipboardText( url.c_str( ) );
 				return;
 			}
 
@@ -1588,12 +2181,15 @@ namespace jaketv::menu
 
 			if ( action == action_play_pause )
 			{
-				settings.m_tab = 0;
 				if ( player::is_open( ) )
 				{
+					if ( !player::is_vod( ) )
+						settings.m_tab = 0;
 					player::toggle_playback( );
 					return;
 				}
+
+				settings.m_tab = 0;
 
 				const xtream::live_stream_t* stream = find_stream_by_id( guide::selected_stream_id( ) );
 				if ( stream == nullptr && !xtream_service.live_streams( ).empty( ) )
@@ -1639,10 +2235,24 @@ namespace jaketv::menu
 				return;
 			}
 
+			if ( action == action_organizer )
+			{
+				open_organizer_dialog( );
+				return;
+			}
+
+			if ( action == action_account_info )
+			{
+				open_account_info_dialog( );
+				return;
+			}
+
 			if ( action == action_refresh_playlist )
 			{
 				const xtream::account_t account = xtream_service.account( );
 				player::reset( );
+				movies::reset( );
+				series::reset( );
 				xtream_service.login( account );
 				return;
 			}
@@ -1657,6 +2267,8 @@ namespace jaketv::menu
 			{
 				epg_cache.clear( );
 				clear_icons( );
+				clear_posters( );
+				series::reset( );
 				guide::refresh_epg( );
 				return;
 			}
@@ -1716,12 +2328,52 @@ namespace jaketv::menu
 		config.set_bool( "always_on_top", settings.m_always_on_top );
 		config.set_bool( "show_details", settings.m_show_details );
 		config.set_bool( "epg_multithreaded", settings.m_epg_multithreaded );
+		config.set_bool( "vod_multithreaded", settings.m_vod_multithreaded );
 		config.set_bool( "hardware_decoding", settings.m_hardware_decoding );
+		config.set_int( "buffer_mode", std::clamp( settings.m_buffer_mode, 0, 2 ) );
+		config.set_int( "channel_sort", std::clamp( settings.m_channel_sort, 0, 4 ) );
+		config.set_bool( "hide_duplicates", settings.m_hide_duplicates );
+		config.set_bool( "hide_duplicate_movies", settings.m_hide_duplicate_movies );
+		config.set_int( "epg_time_offset_minutes", std::clamp( settings.m_epg_time_offset_minutes, -720, 840 ) );
+		config.set_bool( "clock_24h", settings.m_clock_24h );
 		config.set_int( "volume", static_cast< int >( std::lround( std::clamp( settings.m_volume, 0.0f, 1.0f ) * 100.0f ) ) );
 		config.set_bool( "muted", settings.m_muted );
 		config.set_int( "player_mode", std::clamp( settings.m_player_mode, 0, 2 ) );
+		config.set_int( "window_width", std::clamp( settings.m_window_width, 680, 16384 ) );
+		config.set_int( "window_height", std::clamp( settings.m_window_height, 460, 16384 ) );
 		config.set_string( "accent_color", format_hex_color( settings.m_accent_col ) );
 		config.save( );
+	}
+
+	void load_window_size( int& width, int& height )
+	{
+		width = 800;
+		height = 600;
+
+		c_config config( "settings.json" );
+		if ( !config.load( ) )
+			return;
+
+		width = std::clamp( config.get_int( "window_width", width ), 680, 16384 );
+		height = std::clamp( config.get_int( "window_height", height ), 460, 16384 );
+	}
+
+	void save_window_size( )
+	{
+		UINT width = 0;
+		UINT height = 0;
+		window.normal_size( width, height );
+		if ( width == 0 || height == 0 )
+			return;
+
+		const int clamped_width = std::clamp( static_cast< int >( width ), 680, 16384 );
+		const int clamped_height = std::clamp( static_cast< int >( height ), 460, 16384 );
+		if ( settings.m_window_width == clamped_width && settings.m_window_height == clamped_height )
+			return;
+
+		settings.m_window_width = clamped_width;
+		settings.m_window_height = clamped_height;
+		save_settings( );
 	}
 
 	void init( )
@@ -1729,6 +2381,8 @@ namespace jaketv::menu
 		load_settings( );
 		window.set_topmost( settings.m_always_on_top );
 		media_player.set_hardware_decoding( settings.m_hardware_decoding );
+		media_player.set_buffer_mode( settings.m_buffer_mode );
+		guide::sync_epg_offset( static_cast< std::int64_t >( settings.m_epg_time_offset_minutes ) * 60 );
 		player::init( );
 	}
 
@@ -1752,6 +2406,7 @@ namespace jaketv::menu
 		ImGui::Begin( "JakeTV", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollWithMouse );
 
 		media_player.update( );
+		player::update( );
 
 		if ( player::is_fullscreen( ) )
 		{
@@ -1783,7 +2438,15 @@ namespace jaketv::menu
 
 			const char* tab_names[] = { "Guide", "Movies", "Series" };
 			const ImVec2 tabs_size( ml.content_max.x - ml.content_min.x, ml.content_max.y - ml.content_min.y );
+			const int previous_tab = settings.m_tab;
 			win95::tab_layout tl = win95::tabs_and_page( tab_names, IM_ARRAYSIZE( tab_names ), &settings.m_tab, tabs_size );
+			if ( previous_tab != settings.m_tab )
+			{
+				if ( previous_tab == 0 )
+					guide::stop_epg_queue( );
+				if ( player::is_open( ) )
+					player::close( );
+			}
 
 			ImGui::SetCursorScreenPos( tl.content_min );
 			ImGui::BeginChild( "##page_content", ImVec2( tl.content_max.x - tl.content_min.x, tl.content_max.y - tl.content_min.y ), ImGuiChildFlags_None );
@@ -1814,13 +2477,14 @@ namespace jaketv::menu
 					}
 
 					case 1:
+					{
+						movies::render( ImVec2( avail_w, avail_h ) );
+						break;
+					}
+
 					case 2:
 					{
-						const char* message = "Coming soon";
-						const ImVec2 message_size = ImGui::CalcTextSize( message );
-						const ImVec2 content_min = ImGui::GetCursorScreenPos( );
-						const ImVec2 message_pos( std::floor( content_min.x + ( avail_w - message_size.x ) * 0.5f ), std::floor( content_min.y + ( avail_h - message_size.y ) * 0.5f ) );
-						ImGui::GetWindowDrawList( )->AddText( message_pos, win95::c_disabled, message );
+						series::render( ImVec2( avail_w, avail_h ) );
 						break;
 					}
 				}
@@ -1842,6 +2506,8 @@ namespace jaketv::menu
 		render_accounts_dialog( );
 		render_import_dialog( );
 		render_settings_dialog( );
+		render_organizer_dialog( );
+		render_account_info_dialog( );
 		render_shortcuts_dialog( );
 		render_about_dialog( );
 
@@ -1869,6 +2535,14 @@ namespace jaketv::menu
 			window.begin_resize( );
 
 		if ( window.is_resizing( ) )
+		{
+			settings.m_window_resizing = true;
 			ImGui::SetMouseCursor( ImGuiMouseCursor_ResizeNWSE );
+		}
+		else if ( settings.m_window_resizing )
+		{
+			settings.m_window_resizing = false;
+			save_window_size( );
+		}
 	}
 }

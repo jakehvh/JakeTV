@@ -25,6 +25,7 @@ namespace jaketv::menu::win95
 	void px( ImDrawList* dl, float x, float y, float w, float h, ImColor col );
 	void draw_raised( ImDrawList* dl, ImVec2 a, ImVec2 b );
 	void draw_sunken( ImDrawList* dl, ImVec2 a, ImVec2 b );
+	void draw_star( ImDrawList* dl, ImVec2 center, ImColor fill, ImColor outline, bool filled );
 
 	bool button( const char* label, ImVec2 size = ImVec2( 0, 0 ) );
 	void label_text( const char* text );

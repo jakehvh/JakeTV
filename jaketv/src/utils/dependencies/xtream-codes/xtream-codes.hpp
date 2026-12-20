@@ -24,6 +24,10 @@ namespace jaketv::xtream
 		std::string m_username;
 		std::string m_exp_date;
 		int m_max_connections = 0;
+		bool m_has_active_connections = false;
+		int m_active_connections = 0;
+		bool m_is_trial = false;
+		std::string m_created_at;
 	};
 
 	struct server_info_t
@@ -62,10 +66,27 @@ namespace jaketv::xtream
 		int m_stream_id = 0;
 		std::string m_name;
 		std::string m_category_id;
+		std::vector< std::string > m_category_ids{ };
 		std::string m_icon;
 		std::string m_container_extension;
 		std::string m_rating;
+		std::int64_t m_added = 0;
+		double m_rating_value = 0.0;
 		std::string m_direct_source;
+	};
+
+	struct vod_info_t
+	{
+		std::string m_plot;
+		std::string m_cast;
+		std::string m_director;
+		std::string m_genre;
+		std::string m_release_date;
+		std::string m_duration;
+		std::string m_rating;
+		std::string m_image;
+		std::string m_backdrop;
+		std::string m_trailer;
 	};
 
 	struct series_t
@@ -74,13 +95,41 @@ namespace jaketv::xtream
 		int m_series_id = 0;
 		std::string m_name;
 		std::string m_category_id;
+		std::vector< std::string > m_category_ids{ };
 		std::string m_cover;
+		std::string m_backdrop;
 		std::string m_plot;
 		std::string m_cast;
 		std::string m_director;
 		std::string m_genre;
 		std::string m_release_date;
 		std::string m_rating;
+		double m_rating_value = 0.0;
+		std::string m_trailer;
+	};
+
+	struct episode_t
+	{
+		int m_id = 0;
+		int m_episode_num = 0;
+		int m_season = 0;
+		std::string m_title;
+		std::string m_container_extension;
+		std::string m_duration;
+		std::string m_rating;
+		std::string m_image;
+		std::string m_air_date;
+	};
+
+	struct season_t
+	{
+		int m_season = 0;
+		std::vector< episode_t > m_episodes{ };
+	};
+
+	struct series_info_t
+	{
+		std::vector< season_t > m_seasons{ };
 	};
 
 	struct epg_program_t
@@ -103,12 +152,15 @@ namespace jaketv::xtream
 		void set_account( const account_t& account );
 
 		bool login( user_info_t& info, server_info_t& server, std::string& error ) const;
+		bool get_account_info( user_info_t& info, server_info_t& server, std::string& error ) const;
 		bool get_live_categories( std::vector< category_t >& out, std::string& error ) const;
 		bool get_vod_categories( std::vector< category_t >& out, std::string& error ) const;
 		bool get_series_categories( std::vector< category_t >& out, std::string& error ) const;
 		bool get_live_streams( std::vector< live_stream_t >& out, std::string& error, const std::string& category_id = "", const transfer_progress_t& progress = { } ) const;
-		bool get_vod_streams( std::vector< vod_stream_t >& out, std::string& error, const std::string& category_id = "" ) const;
-		bool get_series( std::vector< series_t >& out, std::string& error, const std::string& category_id = "" ) const;
+		bool get_vod_streams( std::vector< vod_stream_t >& out, std::string& error, const std::string& category_id = "", const transfer_progress_t& progress = { } ) const;
+		bool get_vod_info( int vod_id, vod_info_t& out, std::string& error ) const;
+		bool get_series( std::vector< series_t >& out, std::string& error, const std::string& category_id = "", const transfer_progress_t& progress = { } ) const;
+		bool get_series_info( int series_id, series_info_t& out, std::string& error ) const;
 		bool get_short_epg( int stream_id, std::vector< epg_program_t >& out, std::string& error, int limit = 4 ) const;
 		bool get_simple_data_table( int stream_id, std::vector< epg_program_t >& out, std::string& error ) const;
 		bool get_xmltv( std::string& out, std::string& error ) const;
